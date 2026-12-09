@@ -1,4 +1,18 @@
-import type { AppSettings, MemoryItem } from '../app/types.ts';
+import type {
+  AppSettings,
+  ConstellationItem,
+  MemoryItem,
+  WishItem,
+} from '../app/types.ts';
+
+export interface ServerAudioMeta {
+  exists: boolean;
+  originalName?: string;
+  mimeType?: string;
+  size?: number;
+  updatedAt?: number;
+  url?: string;
+}
 
 interface ServerMemoryRecord {
   id: string;
@@ -213,6 +227,100 @@ export class ServerPhotoStore {
     const res = await fetch('/api/memories', { method: 'DELETE' });
     if (!res.ok) {
       throw new Error(`Server clear failed (${res.status})`);
+    }
+  }
+
+  async listWishes(): Promise<WishItem[]> {
+    const res = await fetchWithTimeout(
+      '/api/wishes',
+      { cache: 'no-store' },
+      SETTINGS_TIMEOUT_MS
+    );
+    if (!res.ok) throw new Error(`Server wishes load failed (${res.status})`);
+    const data = (await res.json()) as unknown;
+    return Array.isArray(data) ? (data as WishItem[]) : [];
+  }
+
+  async saveWishes(wishes: WishItem[]): Promise<void> {
+    const res = await fetchWithTimeout(
+      '/api/wishes',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(wishes),
+      },
+      SETTINGS_TIMEOUT_MS
+    );
+    if (!res.ok) throw new Error(`Server wishes save failed (${res.status})`);
+  }
+
+  async listConstellations(): Promise<ConstellationItem[]> {
+    const res = await fetchWithTimeout(
+      '/api/constellations',
+      { cache: 'no-store' },
+      SETTINGS_TIMEOUT_MS
+    );
+    if (!res.ok) {
+      throw new Error(`Server constellations load failed (${res.status})`);
+    }
+    const data = (await res.json()) as unknown;
+    return Array.isArray(data) ? (data as ConstellationItem[]) : [];
+  }
+
+  async saveConstellations(constellations: ConstellationItem[]): Promise<void> {
+    const res = await fetchWithTimeout(
+      '/api/constellations',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(constellations),
+      },
+      SETTINGS_TIMEOUT_MS
+    );
+    if (!res.ok) {
+      throw new Error(`Server constellations save failed (${res.status})`);
+    }
+  }
+
+  async getAudioMeta(): Promise<ServerAudioMeta> {
+    try {
+      const res = await fetchWithTimeout(
+        '/api/audio/meta',
+        { cache: 'no-store' },
+        SETTINGS_TIMEOUT_MS
+      );
+      if (!res.ok) return { exists: false };
+      return (await res.json()) as ServerAudioMeta;
+    } catch {
+      return { exists: false };
+    }
+  }
+
+  async uploadAudio(file: File): Promise<ServerAudioMeta> {
+    const contentType =
+      file.type && file.type.startsWith('audio/') ? file.type : 'audio/mpeg';
+    const res = await fetchWithTimeout(
+      '/api/audio',
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': contentType,
+          'X-Audio-Filename': encodeURIComponent(file.name || 'custom-audio'),
+        },
+        body: file,
+      },
+      30000
+    );
+    if (!res.ok) {
+      throw new Error(`Server audio upload failed (${res.status})`);
+    }
+    return (await res.json()) as ServerAudioMeta;
+  }
+
+  async deleteAudio(): Promise<void> {
+    const res = await fetchWithTimeout('/api/audio', { method: 'DELETE' }, SETTINGS_TIMEOUT_MS);
+    if (!res.ok) {
+      throw new Error(`Server audio delete failed (${res.status})`);
     }
   }
 }

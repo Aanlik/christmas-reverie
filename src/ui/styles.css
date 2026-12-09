@@ -409,7 +409,7 @@ button:focus-visible {
   font-size: 0.84rem;
 }
 
-/* Memory Card Modal (3D Flip Front/Back) */
+/* Memory Card Modal (3D Flip Front/Back + Shuttle Zoom In/Out) */
 .memory-modal-backdrop {
   position: fixed;
   inset: 0;
@@ -417,13 +417,62 @@ button:focus-visible {
   display: none;
   align-items: center;
   justify-content: center;
-  background: rgba(4, 8, 18, 0.42);
+  background: rgba(4, 8, 18, 0.44);
+  backdrop-filter: blur(6px);
   pointer-events: auto;
   padding: 20px;
+  opacity: 0;
+  transition: opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    backdrop-filter 0.36s ease;
 }
 
 .memory-modal-backdrop.open {
   display: flex;
+  opacity: 1;
+}
+
+.memory-modal-backdrop.opening {
+  opacity: 0;
+  backdrop-filter: blur(0px);
+}
+
+.memory-modal-backdrop.closing {
+  display: flex;
+  opacity: 0;
+  backdrop-filter: blur(0px);
+  pointer-events: none;
+}
+
+.memory-warp-burst {
+  position: fixed;
+  inset: -15%;
+  pointer-events: none;
+  background: radial-gradient(
+    circle at center,
+    rgba(255, 255, 255, 0) 24%,
+    rgba(190, 225, 255, 0.16) 56%,
+    rgba(120, 180, 255, 0.04) 85%,
+    transparent 100%
+  );
+  opacity: 0;
+  transform: scale(0.55);
+  transition: transform 0.55s cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 0.5s ease;
+}
+
+.memory-modal-backdrop.open .memory-warp-burst {
+  opacity: 0;
+  transform: scale(1.35);
+}
+
+.memory-modal-backdrop.opening .memory-warp-burst {
+  opacity: 0.9;
+  transform: scale(0.45);
+}
+
+.memory-modal-backdrop.closing .memory-warp-burst {
+  opacity: 0.65;
+  transform: scale(0.45);
 }
 
 .memory-card-shell {
@@ -432,6 +481,30 @@ button:focus-visible {
   flex-direction: column;
   gap: 12px;
   perspective: 1200px;
+  transform: scale(1) translateZ(0);
+  filter: blur(0px);
+  transition: transform 0.46s cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 0.34s ease,
+    filter 0.38s ease;
+}
+
+.memory-modal-backdrop.opening .memory-card-shell {
+  transform: scale(0.26) translateZ(-420px);
+  filter: blur(8px);
+}
+
+.memory-modal-backdrop.closing .memory-card-shell {
+  transform: scale(0.22) translateZ(-380px);
+  opacity: 0;
+  filter: blur(8px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .memory-modal-backdrop,
+  .memory-card-shell,
+  .memory-warp-burst {
+    transition: none !important;
+  }
 }
 
 .memory-card-inner {

@@ -65,6 +65,10 @@ export interface AppSettings {
   twoHandHeartEnabled: boolean;
   swipeMeteorEnabled: boolean;
   swipeThemeEnabled: boolean;
+  randomFireworksEnabled: boolean;
+  autoOpenMemoryEnabled: boolean;
+  autoOpenMemoryIntervalSec: number;
+  useCustomAudio: boolean;
   giftLetters: string[];
 }
 

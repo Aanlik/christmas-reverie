@@ -106,6 +106,15 @@ export class AppController {
   private countdownActive = false;
   private autoHideTimer: number | null = null;
   private serverSaveTimer: number | null = null;
+  private randomFireworksTimer: number | null = null;
+  private autoOpenMemoryTimer: number | null = null;
+  private isCurrentFocusAutoOpened = false;
+  private lastAutoOpenedIndex: number | null = null;
+  private pendingNoteSaves = new Map<
+    string,
+    { timer: number; title: string; date: string; note: string }
+  >();
+  private pendingAutoPlayUnlock = false;
   private photoFireworkCursor = 0;
   private pointerDownPos: { x: number; y: number } | null = null;
   private activePointers = new Map<
@@ -132,6 +141,7 @@ export class AppController {
         const serverSettings = await this.serverPhotos.loadSettings();
         if (serverSettings) {
           this.settings = migrateSettings({ ...this.settings, ...serverSettings });
+          await this.db.saveSettings(this.settings);
         }
       }
     } catch {
@@ -262,7 +272,9 @@ export class AppController {
       onUploadPhotos: (files) => void this.handleUploadPhotos(files),
       onUploadAudio: (file) => void this.handleUploadAudio(file),
       onUseBuiltInAudio: () => {
+        this.pendingAutoPlayUnlock = false;
         this.audio.useBuiltInSynth();
+        void this.updateSettings({ useCustomAudio: false });
         this.hud.updateSceneUI(
           this.machine.getSnapshot().scene,
           this.audio.isPlaying(),
@@ -285,12 +297,36 @@ export class AppController {
     });
 
     this.cardModal = new MemoryCardModal(this.container, {
-      onPrev: () => this.stepPhoto(-1),
-      onNext: () => this.stepPhoto(1),
-      onClose: () => this.machine.dispatch({ type: 'CLOSE_FOCUS' }),
+      onPrev: () => {
+        this.flushPendingNoteSaves();
+        this.isCurrentFocusAutoOpened = false;
+        this.stepPhoto(-1);
+      },
+      onNext: () => {
+        this.flushPendingNoteSaves();
+        this.isCurrentFocusAutoOpened = false;
+        this.stepPhoto(1);
+      },
+      onClose: () => {
+        this.flushPendingNoteSaves();
+        this.isCurrentFocusAutoOpened = false;
+        this.machine.dispatch({ type: 'CLOSE_FOCUS' });
+      },
       onSaveNote: (id, title, date, note) =>
         void this.saveMemoryNote(id, title, date, note),
       onDelete: (id) => void this.deleteMemory(id),
+      onUserInteract: () => {
+        this.isCurrentFocusAutoOpened = false;
+      },
+      onAutoFlipComplete: () => {
+        if (
+          this.isCurrentFocusAutoOpened &&
+          this.machine.getSnapshot().scene === 'PHOTO_FOCUS'
+        ) {
+          this.isCurrentFocusAutoOpened = false;
+          this.machine.dispatch({ type: 'CLOSE_FOCUS' });
+        }
+      },
     });
 
     this.gestureService = new GestureService(this.hud.videoEl, {
@@ -323,9 +359,10 @@ export class AppController {
       onFocusOrNextPhoto: () => this.openOrAdvancePhoto(),
       onCancelOrClose: () => this.handleEscape(),
       onRotate: (az, pol) => this.renderEngine.rotateBy(az, pol),
+      onZoom: (factor) => this.renderEngine.zoomBy(factor),
     });
 
-    this.machine.subscribe((next) => this.onStateChange(next));
+    this.machine.subscribe((next, prev) => this.onStateChange(next, prev));
 
     const dom = this.renderEngine.renderer.domElement;
     dom.addEventListener('pointerdown', this.onCanvasPointerDown);
@@ -337,6 +374,7 @@ export class AppController {
     window.addEventListener('pointerdown', this.onUserActivity, { passive: true });
     window.addEventListener('keydown', this.onUserActivity, { passive: true });
     window.addEventListener('touchstart', this.onUserActivity, { passive: true });
+    window.addEventListener('beforeunload', this.onBeforeUnload);
     this.resetAutoHideTimer();
 
     // Start 3D scene immediately before loading memories so slow/multi-photo clients never block on first paint
@@ -344,6 +382,9 @@ export class AppController {
       type: 'INIT_COMPLETE',
       skipIntro: this.settings.reducedMotion,
     });
+    if (this.settings.randomFireworksEnabled) {
+      this.scheduleRandomFireworks(true);
+    }
 
     this.renderEngine.start((dt, elapsed) => this.onFrame(dt, elapsed));
 
@@ -367,12 +408,37 @@ export class AppController {
     ]);
     if (constellationsRes.status === 'fulfilled') {
       this.constellations = constellationsRes.value;
-      this.brush3D.loadConstellations(this.constellations);
     }
     if (wishesRes.status === 'fulfilled') {
       this.wishes = wishesRes.value;
-      this.hud.setWishes(this.wishes);
     }
+
+    if (this.serverPhotos.isAvailable()) {
+      try {
+        const serverConstellations = await this.serverPhotos.listConstellations();
+        if (serverConstellations.length > 0) {
+          this.constellations = serverConstellations;
+        } else if (this.constellations.length > 0) {
+          void this.serverPhotos.saveConstellations(this.constellations);
+        }
+      } catch {
+        // Keep local constellations
+      }
+
+      try {
+        const serverWishes = await this.serverPhotos.listWishes();
+        if (serverWishes.length > 0) {
+          this.wishes = serverWishes;
+        } else if (this.wishes.length > 0) {
+          void this.serverPhotos.saveWishes(this.wishes);
+        }
+      } catch {
+        // Keep local wishes
+      }
+    }
+
+    this.brush3D.loadConstellations(this.constellations);
+    this.hud.setWishes(this.wishes);
 
     try {
       if (this.serverPhotos.isAvailable()) {
@@ -393,7 +459,61 @@ export class AppController {
     } catch {
       // Keep running even if gallery texture setup partially fails
     }
+
+    if (this.serverPhotos.isAvailable() && this.settings.useCustomAudio !== false) {
+      try {
+        const meta = await this.serverPhotos.getAudioMeta();
+        if (meta.exists && meta.url) {
+          const version = meta.updatedAt ? `?v=${meta.updatedAt}` : '';
+          await this.audio.loadCustomAudioUrl(`${meta.url}${version}`);
+          await this.startDefaultCustomAudio();
+        }
+      } catch {
+        // Ignore audio preload failures
+      }
+    }
   }
+
+  private async startDefaultCustomAudio(): Promise<void> {
+    if (!this.audio.isUsingCustomTrack()) return;
+    try {
+      await this.audio.play();
+      this.pendingAutoPlayUnlock = false;
+      this.hud.updateSceneUI(
+        this.machine.getSnapshot().scene,
+        this.audio.isPlaying(),
+        this.brushMode
+      );
+    } catch {
+      this.pendingAutoPlayUnlock = true;
+      window.addEventListener('click', this.onUnlockAudio, { passive: true });
+      window.addEventListener('keydown', this.onUnlockAudio, { passive: true });
+      window.addEventListener('touchend', this.onUnlockAudio, { passive: true });
+    }
+  }
+
+  private onUnlockAudio = (): void => {
+    window.removeEventListener('click', this.onUnlockAudio);
+    window.removeEventListener('keydown', this.onUnlockAudio);
+    window.removeEventListener('touchend', this.onUnlockAudio);
+    if (!this.pendingAutoPlayUnlock) return;
+    this.pendingAutoPlayUnlock = false;
+    if (this.settings.useCustomAudio === false || !this.audio.isUsingCustomTrack()) {
+      return;
+    }
+    void this.audio
+      .play()
+      .then(() => {
+        this.hud.updateSceneUI(
+          this.machine.getSnapshot().scene,
+          this.audio.isPlaying(),
+          this.brushMode
+        );
+      })
+      .catch(() => {
+        // Ignore if still blocked
+      });
+  };
 
   private onFrame(dt: number, elapsed: number): void {
     this.qualityManager.recordFrame(dt, performance.now());
@@ -420,16 +540,23 @@ export class AppController {
     );
 
     this.globe3D.update(dt, elapsed, this.settings.reducedMotion);
-    const globeScale = this.globe3D.getSceneContentScale();
+    const morph = this.scene3D.getMorphProgress();
+    const scatter = this.scene3D.getScatterProgress();
+    const globeScale = this.globe3D.getSceneContentScale(morph, scatter);
+    const globeYOffset = this.globe3D.getSceneContentYOffset(morph, scatter);
+    this.scene3D.setGlobeBlend(this.globe3D.getBlend());
     this.scene3D.root.scale.setScalar(globeScale);
+    this.scene3D.root.position.y = globeYOffset;
     this.gallery3D.root.scale.setScalar(globeScale);
+    this.gallery3D.root.position.y = globeYOffset;
     this.gifts3D.root.scale.setScalar(globeScale);
+    this.gifts3D.root.position.y = globeYOffset;
 
     this.gifts3D.update(
       dt,
       elapsed,
       this.scene3D.getGrow(),
-      this.scene3D.getMorphProgress(),
+      morph,
       this.settings.reducedMotion
     );
 
@@ -437,8 +564,8 @@ export class AppController {
       dt,
       elapsed,
       this.scene3D.getGrow(),
-      this.scene3D.getMorphProgress(),
-      this.scene3D.getScatterProgress(),
+      morph,
+      scatter,
       this.renderEngine.camera,
       this.settings.reducedMotion
     );
@@ -454,7 +581,10 @@ export class AppController {
     this.wishingPool.update(dt, this.settings.reducedMotion);
   }
 
-  private onStateChange(next: ReturnType<StateMachine['getSnapshot']>): void {
+  private onStateChange(
+    next: ReturnType<StateMachine['getSnapshot']>,
+    prev: ReturnType<StateMachine['getSnapshot']>
+  ): void {
     this.hud.updateSceneUI(next.scene, this.audio.isPlaying(), this.brushMode);
     this.scene3D.setFireworksDim(next.scene === 'FIREWORKS');
     this.globe3D.setActive(next.scene === 'GLOBE');
@@ -463,6 +593,24 @@ export class AppController {
       next.scene === 'GLOBE' ? false : this.settings.snow
     );
 
+    if (prev.scene === 'PHOTO_FOCUS' && next.scene !== 'PHOTO_FOCUS') {
+      this.flushPendingNoteSaves();
+      this.isCurrentFocusAutoOpened = false;
+      this.cardModal.hide();
+      if (
+        next.scene === 'TREE' ||
+        next.scene === 'NEBULA' ||
+        next.scene === 'SCATTER'
+      ) {
+        this.renderEngine.triggerPhotoWarp('out');
+      }
+    }
+
+    const exitingGlobe = prev.scene === 'GLOBE' && next.scene !== 'GLOBE';
+    const returningFromFocus =
+      prev.scene === 'PHOTO_FOCUS' &&
+      (next.scene === 'TREE' || next.scene === 'NEBULA' || next.scene === 'SCATTER');
+
     if (next.scene === 'INTRO') {
       this.renderEngine.setCameraViewMode('orbit');
       this.introElapsed = 0;
@@ -470,42 +618,58 @@ export class AppController {
       this.scene3D.setMorphTarget(0);
       this.scene3D.setScatterTarget(0);
       this.scene3D.setVisible(true);
-      this.cardModal.hide();
+      this.cardModal.hide(true);
       this.fireworks.stop();
     } else if (next.scene === 'TREE') {
-      this.renderEngine.setCameraViewMode('orbit');
+      if (exitingGlobe) {
+        this.renderEngine.triggerGlobeTransition(false, 'orbit');
+      } else if (!returningFromFocus) {
+        this.renderEngine.setCameraViewMode('orbit');
+      }
       this.scene3D.setGrow(1);
       this.scene3D.setMorphTarget(0);
       this.scene3D.setScatterTarget(0);
       this.scene3D.setVisible(true);
       this.gallery3D.setFocusedIndex(null);
-      this.cardModal.hide();
     } else if (next.scene === 'NEBULA') {
-      this.renderEngine.setCameraViewMode('center');
+      if (exitingGlobe) {
+        this.renderEngine.triggerGlobeTransition(false, 'center', 2.8);
+      } else if (!returningFromFocus) {
+        this.renderEngine.setCameraViewMode('center', false, 2.8);
+      }
       this.scene3D.setGrow(1);
       this.scene3D.setMorphTarget(1);
       this.scene3D.setScatterTarget(0);
       this.scene3D.setVisible(true);
       this.gallery3D.setFocusedIndex(null);
-      this.cardModal.hide();
     } else if (next.scene === 'SCATTER') {
-      this.renderEngine.setCameraViewMode('center');
+      if (exitingGlobe) {
+        this.renderEngine.triggerGlobeTransition(false, 'center', 4.8);
+      } else if (!returningFromFocus) {
+        this.renderEngine.setCameraViewMode('center', false, 4.8);
+      }
       this.scene3D.setGrow(1);
       this.scene3D.setMorphTarget(0);
       this.scene3D.setScatterTarget(1);
       this.scene3D.setVisible(true);
       this.gallery3D.setFocusedIndex(null);
-      this.cardModal.hide();
     } else if (next.scene === 'PHOTO_FOCUS') {
       const idx = next.focusedPhotoIndex ?? 0;
+      const worldPos = this.gallery3D.getPhotoWorldPosition(idx);
       this.gallery3D.setFocusedIndex(idx);
+      if (prev.scene !== 'PHOTO_FOCUS') {
+        this.renderEngine.triggerPhotoWarp('in', worldPos ?? undefined);
+      }
       const item = this.activeMemories[idx];
       if (item) {
-        this.cardModal.show(item);
+        this.cardModal.show(item, {
+          autoFlip: true,
+          reducedMotion: this.settings.reducedMotion,
+        });
       }
     } else if (next.scene === 'FIREWORKS') {
       this.renderEngine.setCameraViewMode('orbit');
-      this.cardModal.hide();
+      this.cardModal.hide(true);
       let firstPhoto: Blob | null = null;
       if (this.userMemories.length > 0) {
         const idx = this.photoFireworkCursor % this.userMemories.length;
@@ -526,9 +690,25 @@ export class AppController {
         }
       );
     } else if (next.scene === 'GLOBE') {
-      this.renderEngine.setCameraViewMode('orbit');
-      this.cardModal.hide();
+      this.renderEngine.triggerGlobeTransition(true);
+      this.cardModal.hide(true);
       this.gallery3D.setFocusedIndex(null);
+    }
+
+    if (next.scene === 'NEBULA' || next.scene === 'SCATTER') {
+      if (this.settings.autoOpenMemoryEnabled) {
+        this.scheduleAutoOpenMemory();
+      }
+    } else {
+      this.clearAutoOpenMemory();
+    }
+
+    if (
+      prev.scene === 'FIREWORKS' &&
+      next.scene !== 'FIREWORKS' &&
+      this.settings.randomFireworksEnabled
+    ) {
+      this.scheduleRandomFireworks(false);
     }
   }
 
@@ -664,6 +844,9 @@ export class AppController {
     this.constellations.push(saved);
     try {
       await this.db.putConstellation(saved);
+      if (this.serverPhotos.isAvailable()) {
+        void this.serverPhotos.saveConstellations(this.constellations);
+      }
       this.hud.showToast(t(this.settings.locale).toastConstellationSaved);
     } catch (err) {
       if (err instanceof QuotaExceededStorageError) {
@@ -677,6 +860,9 @@ export class AppController {
     if (!removed) return;
     this.constellations = this.constellations.filter((c) => c.id !== removed.id);
     await this.db.deleteConstellation(removed.id);
+    if (this.serverPhotos.isAvailable()) {
+      void this.serverPhotos.saveConstellations(this.constellations);
+    }
   }
 
   private async clearConstellations(): Promise<void> {
@@ -685,6 +871,9 @@ export class AppController {
     this.constellations = [];
     for (const c of prev) {
       await this.db.deleteConstellation(c.id);
+    }
+    if (this.serverPhotos.isAvailable()) {
+      void this.serverPhotos.saveConstellations([]);
     }
   }
 
@@ -872,6 +1061,9 @@ export class AppController {
     }, 180);
     try {
       await this.db.putWish(wish);
+      if (this.serverPhotos.isAvailable()) {
+        void this.serverPhotos.saveWishes(this.wishes);
+      }
     } catch (err) {
       if (err instanceof QuotaExceededStorageError) {
         this.hud.showToast(t(this.settings.locale).toastQuotaError);
@@ -883,6 +1075,9 @@ export class AppController {
     this.wishes = this.wishes.filter((w) => w.id !== id);
     this.hud.setWishes(this.wishes);
     await this.db.deleteWish(id);
+    if (this.serverPhotos.isAvailable()) {
+      void this.serverPhotos.saveWishes(this.wishes);
+    }
   }
 
   private async exportBackup(): Promise<void> {
@@ -935,6 +1130,10 @@ export class AppController {
 
       this.selectTheme(this.settings.theme);
       await this.updateSettings(this.settings);
+      if (this.serverPhotos.isAvailable()) {
+        await this.serverPhotos.saveConstellations(this.constellations);
+        await this.serverPhotos.saveWishes(this.wishes);
+      }
       this.brush3D.loadConstellations(this.constellations);
       this.hud.setWishes(this.wishes);
       await this.refreshMemoriesDisplay();
@@ -1053,6 +1252,7 @@ export class AppController {
   }
 
   private async toggleMusic(): Promise<void> {
+    this.pendingAutoPlayUnlock = false;
     await this.audio.togglePlay();
     this.hud.updateSceneUI(
       this.machine.getSnapshot().scene,
@@ -1139,6 +1339,27 @@ export class AppController {
     }
     if (patch.quality !== undefined) {
       this.qualityManager.setConfiguredTier(patch.quality);
+    }
+    if (patch.randomFireworksEnabled !== undefined) {
+      if (patch.randomFireworksEnabled) {
+        this.scheduleRandomFireworks(true);
+      } else {
+        this.clearRandomFireworks();
+      }
+    }
+    if (
+      patch.autoOpenMemoryEnabled !== undefined ||
+      patch.autoOpenMemoryIntervalSec !== undefined
+    ) {
+      const sc = this.machine.getSnapshot().scene;
+      if (
+        this.settings.autoOpenMemoryEnabled &&
+        (sc === 'NEBULA' || sc === 'SCATTER')
+      ) {
+        this.scheduleAutoOpenMemory();
+      } else if (!this.settings.autoOpenMemoryEnabled) {
+        this.clearAutoOpenMemory();
+      }
     }
 
     try {
@@ -1228,6 +1449,7 @@ export class AppController {
 
   private async handleUploadAudio(file: File): Promise<void> {
     try {
+      this.pendingAutoPlayUnlock = false;
       await this.audio.loadCustomAudio(file);
       if (!this.audio.isPlaying()) {
         await this.audio.play();
@@ -1237,6 +1459,15 @@ export class AppController {
         this.audio.isPlaying(),
         this.brushMode
       );
+      if (this.serverPhotos.isAvailable()) {
+        try {
+          await this.serverPhotos.uploadAudio(file);
+          await this.updateSettings({ useCustomAudio: true });
+          this.hud.showToast(t(this.settings.locale).toastAudioSavedServer);
+        } catch {
+          this.hud.showToast(t(this.settings.locale).toastAudioError);
+        }
+      }
     } catch {
       this.hud.showToast(t(this.settings.locale).toastAudioError);
     }
@@ -1255,16 +1486,34 @@ export class AppController {
     item.note = note;
     item.updatedAt = Date.now();
     try {
-      if (this.serverPhotos.isAvailable()) {
-        await this.serverPhotos.updateNote(id, title, date, note);
-      } else {
-        await this.db.putMemory(item);
-      }
+      await this.db.putMemory(item);
     } catch (err) {
       if (err instanceof QuotaExceededStorageError) {
         this.hud.showToast(t(this.settings.locale).toastQuotaError);
       }
     }
+    if (this.serverPhotos.isAvailable()) {
+      const prev = this.pendingNoteSaves.get(id);
+      if (prev) clearTimeout(prev.timer);
+      const timer = window.setTimeout(() => {
+        this.pendingNoteSaves.delete(id);
+        void this.serverPhotos.updateNote(id, title, date, note).catch(() => {});
+      }, 300);
+      this.pendingNoteSaves.set(id, { timer, title, date, note });
+    }
+  }
+
+  private flushPendingNoteSaves(): void {
+    if (!this.serverPhotos.isAvailable() || this.pendingNoteSaves.size === 0) {
+      return;
+    }
+    for (const [id, entry] of this.pendingNoteSaves.entries()) {
+      clearTimeout(entry.timer);
+      void this.serverPhotos
+        .updateNote(id, entry.title, entry.date, entry.note)
+        .catch(() => {});
+    }
+    this.pendingNoteSaves.clear();
   }
 
   private async deleteMemory(id: string): Promise<void> {
@@ -1291,10 +1540,15 @@ export class AppController {
   }
 
   private async clearAllData(): Promise<void> {
+    this.flushPendingNoteSaves();
     await this.db.clearAll();
     if (this.serverPhotos.isAvailable()) {
       await this.serverPhotos.clearAll();
+      await this.serverPhotos.saveWishes([]);
+      await this.serverPhotos.saveConstellations([]);
+      await this.serverPhotos.deleteAudio();
     }
+    this.audio.useBuiltInSynth();
     this.userMemories = [];
     this.constellations = [];
     this.wishes = [];
@@ -1357,7 +1611,94 @@ export class AppController {
     }, 4500);
   }
 
+  private scheduleRandomFireworks(soon = false): void {
+    this.clearRandomFireworks();
+    if (!this.settings.randomFireworksEnabled) return;
+    const delayMs = soon
+      ? 4500 + Math.random() * 2500
+      : 12000 + Math.random() * 12000;
+    this.randomFireworksTimer = window.setTimeout(() => {
+      this.randomFireworksTimer = null;
+      if (!this.settings.randomFireworksEnabled) return;
+      const sc = this.machine.getSnapshot().scene;
+      const busy =
+        this.brushMode ||
+        this.hud.isDrawerOpen() ||
+        this.hud.isAnyOverlayOpen() ||
+        this.countdownActive ||
+        this.cardModal.isOpen();
+      if (!busy && (sc === 'TREE' || sc === 'NEBULA' || sc === 'SCATTER')) {
+        this.beginFireworksCountdown(pickRandomFireworksMode());
+      } else {
+        this.scheduleRandomFireworks(true);
+      }
+    }, delayMs);
+  }
+
+  private clearRandomFireworks(): void {
+    if (this.randomFireworksTimer !== null) {
+      clearTimeout(this.randomFireworksTimer);
+      this.randomFireworksTimer = null;
+    }
+  }
+
+  private scheduleAutoOpenMemory(): void {
+    this.clearAutoOpenMemory();
+    if (!this.settings.autoOpenMemoryEnabled) return;
+    const sc = this.machine.getSnapshot().scene;
+    if (sc !== 'NEBULA' && sc !== 'SCATTER') return;
+    const intervalSec = Math.min(
+      120,
+      Math.max(5, this.settings.autoOpenMemoryIntervalSec || 12)
+    );
+    this.autoOpenMemoryTimer = window.setTimeout(() => {
+      this.autoOpenMemoryTimer = null;
+      if (!this.settings.autoOpenMemoryEnabled) return;
+      const curScene = this.machine.getSnapshot().scene;
+      if (curScene !== 'NEBULA' && curScene !== 'SCATTER') return;
+      const blocked =
+        this.brushMode ||
+        this.hud.isDrawerOpen() ||
+        this.hud.isAnyOverlayOpen() ||
+        this.countdownActive ||
+        this.cardModal.isOpen() ||
+        this.activeMemories.length === 0;
+      if (blocked) {
+        this.scheduleAutoOpenMemory();
+        return;
+      }
+      let idx = Math.floor(Math.random() * this.activeMemories.length);
+      if (
+        this.activeMemories.length > 1 &&
+        idx === this.lastAutoOpenedIndex
+      ) {
+        idx = (idx + 1) % this.activeMemories.length;
+      }
+      this.lastAutoOpenedIndex = idx;
+      this.isCurrentFocusAutoOpened = true;
+      this.machine.dispatch({ type: 'FOCUS_PHOTO', index: idx });
+    }, intervalSec * 1000);
+  }
+
+  private clearAutoOpenMemory(): void {
+    if (this.autoOpenMemoryTimer !== null) {
+      clearTimeout(this.autoOpenMemoryTimer);
+      this.autoOpenMemoryTimer = null;
+    }
+  }
+
+  private onBeforeUnload = (): void => {
+    this.flushPendingNoteSaves();
+  };
+
   dispose(): void {
+    this.flushPendingNoteSaves();
+    this.clearRandomFireworks();
+    this.clearAutoOpenMemory();
+    window.removeEventListener('beforeunload', this.onBeforeUnload);
+    window.removeEventListener('click', this.onUnlockAudio);
+    window.removeEventListener('keydown', this.onUnlockAudio);
+    window.removeEventListener('touchend', this.onUnlockAudio);
     if (this.serverSaveTimer !== null) {
       clearTimeout(this.serverSaveTimer);
       this.serverSaveTimer = null;

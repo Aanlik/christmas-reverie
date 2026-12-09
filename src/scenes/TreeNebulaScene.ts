@@ -48,6 +48,7 @@ export class TreeNebulaScene {
   private scatterTarget = 0;
   private dimTarget = 1;
   private dimCurrent = 1;
+  private globeBlend = 0;
 
   constructor(
     scene: THREE.Scene,
@@ -114,6 +115,7 @@ export class TreeNebulaScene {
           uGrow: { value: 0 },
           uMorph: { value: 0 },
           uScatter: { value: 0 },
+          uGlobe: { value: 0 },
           uAudio: { value: 0 },
           uReducedMotion: { value: 0 },
           uDim: { value: 1 },
@@ -142,6 +144,7 @@ export class TreeNebulaScene {
           uGrow: { value: 0 },
           uMorph: { value: 0 },
           uScatter: { value: 0 },
+          uGlobe: { value: 0 },
           uAudio: { value: 0 },
           uReducedMotion: { value: 0 },
           uCrestColor: { value: new THREE.Color(theme.seaCrest) },
@@ -245,6 +248,10 @@ export class TreeNebulaScene {
     this.dimTarget = dimmed ? 0.22 : 1.0;
   }
 
+  setGlobeBlend(blend: number): void {
+    this.globeBlend = THREE.MathUtils.clamp(blend, 0, 1);
+  }
+
   update(
     dt: number,
     elapsed: number,
@@ -292,6 +299,7 @@ export class TreeNebulaScene {
     this.galaxyMaterial.uniforms.uGrow.value = this.growProgress;
     this.galaxyMaterial.uniforms.uMorph.value = this.morphProgress;
     this.galaxyMaterial.uniforms.uScatter.value = this.scatterProgress;
+    this.galaxyMaterial.uniforms.uGlobe.value = this.globeBlend;
     this.galaxyMaterial.uniforms.uAudio.value = audioEnergy;
     this.galaxyMaterial.uniforms.uReducedMotion.value = reducedVal;
 

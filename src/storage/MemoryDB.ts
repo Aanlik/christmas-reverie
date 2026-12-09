@@ -39,6 +39,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   twoHandHeartEnabled: true,
   swipeMeteorEnabled: true,
   swipeThemeEnabled: true,
+  randomFireworksEnabled: false,
+  autoOpenMemoryEnabled: false,
+  autoOpenMemoryIntervalSec: 12,
+  useCustomAudio: true,
   giftLetters: [...DEFAULT_GIFT_LETTERS],
 };
 
@@ -85,6 +89,12 @@ export function migrateSettings(raw: unknown): AppSettings {
         .map((s) => (typeof s === 'string' ? s.slice(0, 400) : ''))
     : [...DEFAULT_GIFT_LETTERS];
 
+  const autoOpenMemoryIntervalSec =
+    typeof obj.autoOpenMemoryIntervalSec === 'number' &&
+    Number.isFinite(obj.autoOpenMemoryIntervalSec)
+      ? Math.round(Math.min(120, Math.max(5, obj.autoOpenMemoryIntervalSec)))
+      : DEFAULT_SETTINGS.autoOpenMemoryIntervalSec;
+
   return {
     schemaVersion: CURRENT_SCHEMA_VERSION,
     theme,
@@ -114,6 +124,17 @@ export function migrateSettings(raw: unknown): AppSettings {
       typeof obj.swipeMeteorEnabled === 'boolean' ? obj.swipeMeteorEnabled : true,
     swipeThemeEnabled:
       typeof obj.swipeThemeEnabled === 'boolean' ? obj.swipeThemeEnabled : true,
+    randomFireworksEnabled:
+      typeof obj.randomFireworksEnabled === 'boolean'
+        ? obj.randomFireworksEnabled
+        : false,
+    autoOpenMemoryEnabled:
+      typeof obj.autoOpenMemoryEnabled === 'boolean'
+        ? obj.autoOpenMemoryEnabled
+        : false,
+    autoOpenMemoryIntervalSec,
+    useCustomAudio:
+      typeof obj.useCustomAudio === 'boolean' ? obj.useCustomAudio : true,
     giftLetters,
   };
 }

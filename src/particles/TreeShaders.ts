@@ -11,6 +11,7 @@ export const TREE_PARTICLE_VERT = /* glsl */ `
   uniform float uGrow;
   uniform float uMorph;
   uniform float uScatter;
+  uniform float uGlobe;
   uniform float uAudio;
   uniform float uReducedMotion;
   uniform float uDim;
@@ -84,8 +85,10 @@ export const TREE_PARTICLE_VERT = /* glsl */ `
     vColor = baseCol * hdrGain * uDim;
     vAlpha = reveal * (0.42 + 0.28 * twinkle) * uDim;
 
-    float perspectiveSize = aSize * uPixelRatio * (15.0 / max(-mvPos.z, 2.5));
-    gl_PointSize = clamp(perspectiveSize * (0.85 + 0.22 * twinkle), 1.0, 16.0);
+    float viewDepthFactor = mix(15.0 / max(-mvPos.z, 2.5), 18.0 / max(-mvPos.z, 1.2), max(uMorph, uScatter));
+    float perspectiveSize = aSize * uPixelRatio * viewDepthFactor;
+    float maxPt = mix(16.0, 26.0, max(uMorph, uScatter));
+    gl_PointSize = clamp(perspectiveSize * (0.85 + 0.22 * twinkle), 1.0, maxPt);
   }
 `;
 
@@ -120,6 +123,7 @@ export const GALAXY_BASE_VERT = /* glsl */ `
   uniform float uGrow;
   uniform float uMorph;
   uniform float uScatter;
+  uniform float uGlobe;
   uniform float uAudio;
   uniform float uReducedMotion;
   uniform vec3 uCrestColor;
@@ -137,7 +141,7 @@ export const GALAXY_BASE_VERT = /* glsl */ `
     // Gentle ripples driven by time + real AnalyserNode audio energy
     float wave = sin(aRadius * 1.45 - uTime * 1.8 * motion + aAngle * 2.0)
                * (0.14 + uAudio * 0.65) * motion;
-    float r = aRadius * mix(0.2, 1.0, baseReveal) * mix(1.0, 1.28, uMorph) * mix(1.0, 1.75, uScatter);
+    float r = aRadius * mix(0.2, 1.0, baseReveal) * mix(1.0, 1.28, uMorph) * mix(1.0, 1.75, uScatter) * mix(1.0, 0.52, uGlobe);
 
     vec3 pos = vec3(
       cos(angle) * r,

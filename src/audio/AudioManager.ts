@@ -56,12 +56,13 @@ export class AudioManager {
     if (this.ctx!.state === 'suspended') {
       await this.ctx!.resume();
     }
-    this.playing = true;
 
     if (this.usingCustomTrack && this.audioEl) {
       this.stopSynthLoop();
       await this.audioEl.play();
+      this.playing = true;
     } else {
+      this.playing = true;
       this.startSynthLoop();
     }
   }
@@ -104,39 +105,71 @@ export class AudioManager {
     return this.playing;
   }
 
+  hasCustomTrack(): boolean {
+    return Boolean(this.audioEl);
+  }
+
+  isUsingCustomTrack(): boolean {
+    return this.usingCustomTrack && Boolean(this.audioEl);
+  }
+
   async loadCustomAudio(file: File): Promise<void> {
     if (file.size <= 0 || file.size > 30 * 1024 * 1024) {
       throw new Error('Audio file exceeds 30MB limit');
     }
+    const url = URL.createObjectURL(file);
+    try {
+      await this.attachAudioSource(url, true);
+    } catch (err) {
+      URL.revokeObjectURL(url);
+      throw err;
+    }
+  }
+
+  async loadCustomAudioUrl(url: string): Promise<void> {
+    await this.attachAudioSource(url, false);
+  }
+
+  private async attachAudioSource(url: string, isObjectUrl: boolean): Promise<void> {
     if (!this.ensureContext()) {
       throw new Error('Web Audio unavailable');
     }
 
-    const url = URL.createObjectURL(file);
-    try {
-      const audio = new Audio();
-      audio.src = url;
-      audio.loop = true;
-      audio.crossOrigin = 'anonymous';
-      await new Promise<void>((resolve, reject) => {
-        audio.oncanplaythrough = () => resolve();
-        audio.onerror = () => reject(new Error('Audio decode failed'));
-      });
+    const audio = new Audio();
+    audio.src = url;
+    audio.loop = true;
+    audio.preload = 'auto';
+    audio.crossOrigin = 'anonymous';
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        audio.oncanplay = null;
+        audio.oncanplaythrough = null;
+        audio.onerror = null;
+      };
+      audio.oncanplay = () => {
+        cleanup();
+        resolve();
+      };
+      audio.oncanplaythrough = () => {
+        cleanup();
+        resolve();
+      };
+      audio.onerror = () => {
+        cleanup();
+        reject(new Error('Audio decode failed'));
+      };
+    });
 
-      this.cleanupCustomAudio();
-      this.customObjectUrl = url;
-      this.audioEl = audio;
-      this.mediaSource = this.ctx!.createMediaElementSource(audio);
-      this.mediaSource.connect(this.masterGain!);
-      this.usingCustomTrack = true;
+    this.cleanupCustomAudio();
+    this.customObjectUrl = isObjectUrl ? url : null;
+    this.audioEl = audio;
+    this.mediaSource = this.ctx!.createMediaElementSource(audio);
+    this.mediaSource.connect(this.masterGain!);
+    this.usingCustomTrack = true;
 
-      if (this.playing) {
-        this.stopSynthLoop();
-        await this.audioEl.play();
-      }
-    } catch (err) {
-      URL.revokeObjectURL(url);
-      throw err;
+    if (this.playing) {
+      this.stopSynthLoop();
+      await this.audioEl.play();
     }
   }
 

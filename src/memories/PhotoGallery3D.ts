@@ -24,6 +24,8 @@ export class PhotoGallery3D {
   private themeColor: THREE.Color;
   private focusIndex: number | null = null;
   private focusProgress = 0;
+  private closingIndex: number | null = null;
+  private closingProgress = 0;
   private loadGeneration = 0;
 
   constructor(scene: THREE.Scene, theme: ThemePalette) {
@@ -102,21 +104,21 @@ export class PhotoGallery3D {
       const ta = i * 2.39996 + 0.4;
       const treePos = new THREE.Vector3(Math.cos(ta) * tr, ty, Math.sin(ta) * tr);
 
-      // Nebula slot: circular orbital gallery ring
+      // Nebula slot: multi-ring orbital gallery with depth separation
       const na = (i / total) * Math.PI * 2;
-      const nr = 8.4;
+      const nr = 6.4 + (i % 3) * 1.75;
       const nebulaPos = new THREE.Vector3(
         Math.cos(na) * nr,
-        1.1 + Math.sin(na * 2) * 0.85,
+        1.1 + Math.sin(na * 2) * 0.95,
         Math.sin(na) * nr
       );
 
-      // Scattered slot: wider drifting constellation halo
-      const sr = 11.2 + (i % 3) * 2.2;
+      // Scattered slot: wider drifting constellation halo with layered depths
+      const sr = 7.2 + (i % 4) * 2.8;
       const sa = na + (i % 2 === 0 ? 0.35 : -0.35);
       const scatterPos = new THREE.Vector3(
         Math.cos(sa) * sr,
-        ((i % 5) - 2) * 1.4 + 0.8,
+        ((i % 5) - 2) * 1.45 + 0.8,
         Math.sin(sa) * sr
       );
 
@@ -203,9 +205,24 @@ export class PhotoGallery3D {
 
   setFocusedIndex(idx: number | null): void {
     if (this.focusIndex !== idx) {
+      if (idx === null && this.focusIndex !== null) {
+        this.closingIndex = this.focusIndex;
+        this.closingProgress = 1;
+      } else {
+        this.closingIndex = null;
+        this.closingProgress = 0;
+      }
       this.focusIndex = idx;
       this.focusProgress = 0;
     }
+  }
+
+  getPhotoWorldPosition(idx: number): THREE.Vector3 | null {
+    const entry = this.entries[idx];
+    if (!entry) return null;
+    const world = new THREE.Vector3();
+    entry.group.getWorldPosition(world);
+    return world;
   }
 
   pickAtScreenPoint(
@@ -241,11 +258,20 @@ export class PhotoGallery3D {
     if (!this.root.visible) return;
 
     if (this.focusIndex !== null) {
-      this.focusProgress = Math.min(1, this.focusProgress + dt * 1.45);
+      this.focusProgress = Math.min(1, this.focusProgress + dt * 1.65);
+    }
+    if (this.closingIndex !== null) {
+      this.closingProgress = Math.max(0, this.closingProgress - dt * 1.9);
+      if (this.closingProgress <= 0.001) {
+        this.closingIndex = null;
+        this.closingProgress = 0;
+      }
     }
 
     const camForward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
     const focusWorldPos = camera.position.clone().add(camForward.multiplyScalar(7.5));
+    const worldPosTmp = new THREE.Vector3();
+    const viewWeight = Math.max(morph, scatter);
 
     for (let i = 0; i < this.entries.length; i++) {
       const entry = this.entries[i];
@@ -274,15 +300,26 @@ export class PhotoGallery3D {
         if (!reducedMotion) {
           entry.group.rotateY((1 - eased) * Math.PI * 2);
         }
-        const s = THREE.MathUtils.lerp(1.0, 2.2, eased);
+        const s = THREE.MathUtils.lerp(1.0, 2.25, eased);
+        entry.group.scale.setScalar(s * visibleFactor);
+      } else if (this.closingIndex === i && this.closingProgress > 0) {
+        // Smooth fly-back shrink to orbit slot
+        const eased = 1 - Math.pow(1 - this.closingProgress, 2.5);
+        entry.group.position.lerpVectors(basePos, focusWorldPos, eased);
+        entry.group.lookAt(camera.position);
+        const s = THREE.MathUtils.lerp(1.0, 2.25, eased);
         entry.group.scale.setScalar(s * visibleFactor);
       } else {
         entry.group.position.copy(basePos);
         entry.group.lookAt(camera.position);
-        const s =
-          THREE.MathUtils.lerp(0.85, 1.35, Math.max(morph, scatter)) *
-          visibleFactor;
-        entry.group.scale.setScalar(s);
+        // Perspective depth scale in Nebula/Scatter ("近大远小")
+        worldPosTmp.copy(basePos).applyMatrix4(this.root.matrixWorld);
+        const distToCam = Math.max(worldPosTmp.distanceTo(camera.position), 2.2);
+        const depthScale = THREE.MathUtils.clamp(9.2 / distToCam, 0.55, 1.85);
+        const baseScale = THREE.MathUtils.lerp(0.85, 1.28, viewWeight);
+        const finalScale =
+          baseScale * THREE.MathUtils.lerp(1.0, depthScale, viewWeight) * visibleFactor;
+        entry.group.scale.setScalar(finalScale);
       }
     }
   }

@@ -8,10 +8,18 @@ export interface MemoryCardCallbacks {
   onClose: () => void;
   onSaveNote: (id: string, title: string, date: string, note: string) => void;
   onDelete: (id: string) => void;
+  onUserInteract?: () => void;
+  onAutoFlipComplete?: () => void;
+}
+
+export interface MemoryCardShowOptions {
+  autoFlip?: boolean;
+  reducedMotion?: boolean;
 }
 
 export class MemoryCardModal {
   readonly backdrop: HTMLDivElement;
+  private warpEl: HTMLDivElement;
   private inner: HTMLDivElement;
   private imgEl: HTMLImageElement;
   private frontTitleEl: HTMLSpanElement;
@@ -34,6 +42,10 @@ export class MemoryCardModal {
   private suppressTapFlip = false;
   private locale: Locale = 'zh-CN';
   private cb: MemoryCardCallbacks;
+  private autoFlipToBackTimer: number | null = null;
+  private autoFlipToFrontTimer: number | null = null;
+  private autoFlipDoneTimer: number | null = null;
+  private closeAnimTimer: number | null = null;
 
   constructor(parent: HTMLElement, cb: MemoryCardCallbacks) {
     this.cb = cb;
@@ -42,6 +54,9 @@ export class MemoryCardModal {
     this.backdrop.className = 'memory-modal-backdrop';
     this.backdrop.setAttribute('role', 'dialog');
     this.backdrop.setAttribute('aria-modal', 'true');
+
+    this.warpEl = document.createElement('div');
+    this.warpEl.className = 'memory-warp-burst';
 
     const shell = document.createElement('div');
     shell.className = 'memory-card-shell';
@@ -113,20 +128,34 @@ export class MemoryCardModal {
     );
 
     shell.append(this.inner, controls);
-    this.backdrop.appendChild(shell);
+    this.backdrop.append(this.warpEl, shell);
     parent.appendChild(this.backdrop);
 
-    this.flipBtn.addEventListener('click', () => this.toggleFlip());
-    this.prevBtn.addEventListener('click', () => this.cb.onPrev());
-    this.nextBtn.addEventListener('click', () => this.cb.onNext());
-    this.closeBtn.addEventListener('click', () => this.cb.onClose());
+    this.flipBtn.addEventListener('click', () => {
+      this.cancelAutoFlipByUser();
+      this.toggleFlip();
+    });
+    this.prevBtn.addEventListener('click', () => {
+      this.cancelAutoFlipByUser();
+      this.cb.onPrev();
+    });
+    this.nextBtn.addEventListener('click', () => {
+      this.cancelAutoFlipByUser();
+      this.cb.onNext();
+    });
+    this.closeBtn.addEventListener('click', () => {
+      this.cancelAutoFlipByUser();
+      this.cb.onClose();
+    });
     this.deleteBtn.addEventListener('click', () => {
+      this.cancelAutoFlipByUser();
       if (this.currentItem && !this.currentItem.isPlaceholder) {
         this.cb.onDelete(this.currentItem.id);
       }
     });
 
     const saveHandler = () => {
+      this.cancelAutoFlipByUser();
       if (!this.currentItem || this.currentItem.isPlaceholder) return;
       this.frontTitleEl.textContent = this.titleInput.value;
       this.cb.onSaveNote(
@@ -136,6 +165,10 @@ export class MemoryCardModal {
         this.noteInput.value.slice(0, 1000)
       );
     };
+    const focusHandler = () => this.cancelAutoFlipByUser();
+    this.titleInput.addEventListener('focus', focusHandler);
+    this.dateInput.addEventListener('focus', focusHandler);
+    this.noteInput.addEventListener('focus', focusHandler);
     this.titleInput.addEventListener('input', saveHandler);
     this.dateInput.addEventListener('input', saveHandler);
     this.noteInput.addEventListener('input', saveHandler);
@@ -181,6 +214,7 @@ export class MemoryCardModal {
           Math.abs(dx) > Math.abs(dy) * 1.35
         ) {
           this.suppressTapFlip = true;
+          this.cancelAutoFlipByUser();
           if (dx < 0) {
             this.cb.onNext();
           } else {
@@ -196,6 +230,7 @@ export class MemoryCardModal {
         this.suppressTapFlip = false;
         return;
       }
+      this.cancelAutoFlipByUser();
       if (!this.flipped) {
         this.toggleFlip();
       }
@@ -220,10 +255,12 @@ export class MemoryCardModal {
     }
   }
 
-  show(item: MemoryItem): void {
+  show(item: MemoryItem, opts?: MemoryCardShowOptions): void {
+    this.clearCloseAnimTimer();
+    this.clearAutoFlipTimers();
+
     this.currentItem = item;
-    this.flipped = false;
-    this.inner.classList.remove('flipped');
+    this.setFlipped(false);
     this.revokeCurrentUrl();
     this.currentUrl = URL.createObjectURL(item.blob);
     this.imgEl.src = this.currentUrl;
@@ -240,27 +277,115 @@ export class MemoryCardModal {
     this.frontBadgeEl.textContent = isPlaceholder
       ? t(this.locale).cardPlaceholderBadge
       : item.date ?? '';
-    this.flipBtn.textContent = t(this.locale).cardFlip;
 
-    this.backdrop.classList.add('open');
+    this.backdrop.classList.remove('closing');
+    if (opts?.reducedMotion) {
+      this.backdrop.classList.remove('opening');
+      this.backdrop.classList.add('open');
+    } else {
+      this.backdrop.classList.add('open', 'opening');
+      const finishOpen = () => {
+        this.backdrop.classList.remove('opening');
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => requestAnimationFrame(finishOpen));
+      } else {
+        finishOpen();
+      }
+    }
+
+    if (opts?.autoFlip !== false) {
+      this.scheduleAutoFlipSequence();
+    }
   }
 
-  hide(): void {
+  hide(immediate = false): void {
+    this.clearAutoFlipTimers();
+    this.clearCloseAnimTimer();
+
+    const wasOpen = this.backdrop.classList.contains('open');
+    this.backdrop.classList.remove('opening');
+
+    if (immediate || !wasOpen) {
+      this.backdrop.classList.remove('open', 'closing');
+      this.currentItem = null;
+      this.revokeCurrentUrl();
+      return;
+    }
+
     this.backdrop.classList.remove('open');
-    this.currentItem = null;
-    this.revokeCurrentUrl();
+    this.backdrop.classList.add('closing');
+    this.closeAnimTimer = window.setTimeout(() => {
+      this.closeAnimTimer = null;
+      this.backdrop.classList.remove('closing');
+      this.currentItem = null;
+      this.revokeCurrentUrl();
+    }, 340);
   }
 
   isOpen(): boolean {
     return this.backdrop.classList.contains('open');
   }
 
-  toggleFlip(): void {
-    this.flipped = !this.flipped;
+  isFlipped(): boolean {
+    return this.flipped;
+  }
+
+  setFlipped(flipped: boolean): void {
+    this.flipped = flipped;
     this.inner.classList.toggle('flipped', this.flipped);
     this.flipBtn.textContent = this.flipped
       ? t(this.locale).cardFlipFront
       : t(this.locale).cardFlip;
+  }
+
+  toggleFlip(): void {
+    this.setFlipped(!this.flipped);
+  }
+
+  private scheduleAutoFlipSequence(): void {
+    this.autoFlipToBackTimer = window.setTimeout(() => {
+      this.autoFlipToBackTimer = null;
+      if (!this.isOpen()) return;
+      this.setFlipped(true);
+      this.autoFlipToFrontTimer = window.setTimeout(() => {
+        this.autoFlipToFrontTimer = null;
+        if (!this.isOpen()) return;
+        this.setFlipped(false);
+        this.autoFlipDoneTimer = window.setTimeout(() => {
+          this.autoFlipDoneTimer = null;
+          if (!this.isOpen()) return;
+          this.cb.onAutoFlipComplete?.();
+        }, 2200);
+      }, 4000);
+    }, 3000);
+  }
+
+  private cancelAutoFlipByUser(): void {
+    this.clearAutoFlipTimers();
+    this.cb.onUserInteract?.();
+  }
+
+  private clearAutoFlipTimers(): void {
+    if (this.autoFlipToBackTimer !== null) {
+      clearTimeout(this.autoFlipToBackTimer);
+      this.autoFlipToBackTimer = null;
+    }
+    if (this.autoFlipToFrontTimer !== null) {
+      clearTimeout(this.autoFlipToFrontTimer);
+      this.autoFlipToFrontTimer = null;
+    }
+    if (this.autoFlipDoneTimer !== null) {
+      clearTimeout(this.autoFlipDoneTimer);
+      this.autoFlipDoneTimer = null;
+    }
+  }
+
+  private clearCloseAnimTimer(): void {
+    if (this.closeAnimTimer !== null) {
+      clearTimeout(this.closeAnimTimer);
+      this.closeAnimTimer = null;
+    }
   }
 
   private revokeCurrentUrl(): void {
@@ -271,6 +396,8 @@ export class MemoryCardModal {
   }
 
   dispose(): void {
+    this.clearAutoFlipTimers();
+    this.clearCloseAnimTimer();
     this.revokeCurrentUrl();
     this.backdrop.remove();
   }

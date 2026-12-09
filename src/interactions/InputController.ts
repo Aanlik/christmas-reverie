@@ -8,6 +8,7 @@ export interface InputHandlerCallbacks {
   onFocusOrNextPhoto: () => void;
   onCancelOrClose: () => void;
   onRotate: (azimuthDelta: number, polarDelta: number) => void;
+  onZoom?: (factor: number) => void;
 }
 
 export function isTypingInInput(target: EventTarget | null): boolean {
@@ -99,6 +100,18 @@ export class InputController {
       case 'ArrowDown': {
         e.preventDefault();
         this.cb.onRotate(0, 0.08);
+        break;
+      }
+      case 'Equal':
+      case 'NumpadAdd': {
+        e.preventDefault();
+        this.cb.onZoom?.(0.88);
+        break;
+      }
+      case 'Minus':
+      case 'NumpadSubtract': {
+        e.preventDefault();
+        this.cb.onZoom?.(1.14);
         break;
       }
     }

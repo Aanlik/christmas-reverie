@@ -37,7 +37,12 @@ export class CrystalGlobeLayer {
     const canvas = document.createElement('canvas');
     canvas.width = 128;
     canvas.height = 128;
-    const ctx = canvas.getContext('2d')!;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      const tex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+      tex.needsUpdate = true;
+      return tex as unknown as THREE.CanvasTexture;
+    }
     ctx.translate(64, 64);
 
     // Soft glowing center
@@ -194,8 +199,22 @@ export class CrystalGlobeLayer {
     this.pedestalMat.color.set(theme.bgMid);
   }
 
-  getSceneContentScale(): number {
-    return THREE.MathUtils.lerp(1.0, 0.72, this.blend);
+  getBlend(): number {
+    return this.blend;
+  }
+
+  getSceneContentScale(morph = 0, scatter = 0): number {
+    // Sphere radius = 7.2, base floor y = -5.2 -> scale each scene mode cleanly inside the crystal globe:
+    // Tree (r~4.35, h~11.4) -> 0.68; Nebula (r~13) -> 0.46; Scatter (r~25) -> 0.26
+    const nebulaScale = THREE.MathUtils.lerp(0.68, 0.46, THREE.MathUtils.clamp(morph, 0, 1));
+    const activeScale = THREE.MathUtils.lerp(nebulaScale, 0.26, THREE.MathUtils.clamp(scatter, 0, 1));
+    return THREE.MathUtils.lerp(1.0, activeScale, this.blend);
+  }
+
+  getSceneContentYOffset(morph = 0, scatter = 0): number {
+    const viewWeight = THREE.MathUtils.clamp(Math.max(morph, scatter), 0, 1);
+    const activeOffset = THREE.MathUtils.lerp(-0.45, 0.35, viewWeight);
+    return THREE.MathUtils.lerp(0, activeOffset, this.blend);
   }
 
   update(dt: number, elapsed: number, reducedMotion: boolean): void {
@@ -205,10 +224,22 @@ export class CrystalGlobeLayer {
 
     if (this.blend < 0.01 && !this.active) {
       this.group.visible = false;
+      this.group.scale.setScalar(1);
       return;
     }
 
     this.group.visible = true;
+    if (reducedMotion) {
+      this.group.scale.setScalar(1);
+    } else if (this.active) {
+      // Elastic zoom-in pop when entering crystal globe
+      const overshoot = Math.sin(this.blend * Math.PI) * 0.06;
+      this.group.scale.setScalar(THREE.MathUtils.lerp(0.72, 1.0, this.blend) + overshoot);
+    } else {
+      // Expand outward as the globe dissolves when exiting
+      this.group.scale.setScalar(THREE.MathUtils.lerp(1.35, 1.0, this.blend));
+    }
+
     this.sphereMat.opacity = (this.tier === 'low' ? 0.18 : 0.22) * this.blend;
     this.rimMat.opacity = 0.85 * this.blend;
     this.pedestalMat.opacity = 0.92 * this.blend;

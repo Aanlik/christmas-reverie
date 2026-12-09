@@ -6,8 +6,12 @@ const PORT = Number(process.env.PORT || 3001);
 const DATA_DIR = process.env.DATA_DIR || '/data/memories';
 const INDEX_FILE = path.join(DATA_DIR, 'index.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+const WISHES_FILE = path.join(DATA_DIR, 'wishes.json');
+const CONSTELLATIONS_FILE = path.join(DATA_DIR, 'constellations.json');
+const AUDIO_META_FILE = path.join(DATA_DIR, 'audio.json');
 const MAX_ITEMS = 25;
 const MAX_BYTES = 20 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 30 * 1024 * 1024;
 
 const EXT_BY_MIME = {
   'image/jpeg': 'jpg',
@@ -20,6 +24,20 @@ const MIME_BY_EXT = {
   jpeg: 'image/jpeg',
   png: 'image/png',
   webp: 'image/webp',
+};
+
+const AUDIO_EXT_BY_MIME = {
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/ogg': 'ogg',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/aac': 'aac',
+  'audio/flac': 'flac',
+  'audio/webm': 'webm',
 };
 
 await fs.mkdir(DATA_DIR, { recursive: true });
@@ -54,6 +72,40 @@ async function writeSettings(settings) {
   const tmp = `${SETTINGS_FILE}.tmp`;
   await fs.writeFile(tmp, JSON.stringify(settings, null, 2), 'utf8');
   await fs.rename(tmp, SETTINGS_FILE);
+}
+
+async function readJsonArray(filePath) {
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeJsonAtomic(filePath, data) {
+  const tmp = `${filePath}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
+  await fs.rename(tmp, filePath);
+}
+
+async function readAudioMeta() {
+  try {
+    const raw = await fs.readFile(AUDIO_META_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function removeExistingAudioFiles() {
+  const meta = await readAudioMeta();
+  if (meta && typeof meta.filename === 'string') {
+    await fs.rm(path.join(DATA_DIR, path.basename(meta.filename)), { force: true });
+  }
+  await fs.rm(AUDIO_META_FILE, { force: true });
 }
 
 function sendJson(res, status, data) {
@@ -119,6 +171,215 @@ const server = http.createServer(async (req, res) => {
       }
       await writeSettings(payload);
       sendJson(res, 200, payload);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/wishes') {
+      const wishes = await readJsonArray(WISHES_FILE);
+      sendJson(res, 200, wishes);
+      return;
+    }
+
+    if (req.method === 'PUT' && pathname === '/api/wishes') {
+      const buf = await readBodyBuffer(req, 256 * 1024);
+      let payload;
+      try {
+        payload = JSON.parse(buf.toString('utf8'));
+      } catch {
+        sendJson(res, 400, { error: 'Invalid wishes JSON' });
+        return;
+      }
+      if (!Array.isArray(payload)) {
+        sendJson(res, 400, { error: 'Wishes must be an array' });
+        return;
+      }
+      const clean = payload
+        .filter((w) => w && typeof w === 'object' && typeof w.text === 'string')
+        .slice(0, 100)
+        .map((w) => ({
+          id: sanitizeId(w.id) || `wish_${Date.now()}`,
+          text: String(w.text).slice(0, 120),
+          createdAt: typeof w.createdAt === 'number' ? w.createdAt : Date.now(),
+        }));
+      await writeJsonAtomic(WISHES_FILE, clean);
+      sendJson(res, 200, clean);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/constellations') {
+      const items = await readJsonArray(CONSTELLATIONS_FILE);
+      sendJson(res, 200, items);
+      return;
+    }
+
+    if (req.method === 'PUT' && pathname === '/api/constellations') {
+      const buf = await readBodyBuffer(req, 1024 * 1024);
+      let payload;
+      try {
+        payload = JSON.parse(buf.toString('utf8'));
+      } catch {
+        sendJson(res, 400, { error: 'Invalid constellations JSON' });
+        return;
+      }
+      if (!Array.isArray(payload)) {
+        sendJson(res, 400, { error: 'Constellations must be an array' });
+        return;
+      }
+      const clean = payload
+        .filter(
+          (c) =>
+            c &&
+            typeof c === 'object' &&
+            Array.isArray(c.points) &&
+            typeof c.color === 'string'
+        )
+        .slice(0, 50)
+        .map((c) => ({
+          id: sanitizeId(c.id) || `const_${Date.now()}`,
+          points: c.points
+            .filter(
+              (p) =>
+                Array.isArray(p) &&
+                p.length === 3 &&
+                p.every((n) => typeof n === 'number' && Number.isFinite(n))
+            )
+            .slice(0, 500),
+          color: String(c.color).slice(0, 32),
+          createdAt: typeof c.createdAt === 'number' ? c.createdAt : Date.now(),
+        }));
+      await writeJsonAtomic(CONSTELLATIONS_FILE, clean);
+      sendJson(res, 200, clean);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/audio/meta') {
+      const meta = await readAudioMeta();
+      if (!meta || !meta.filename) {
+        sendJson(res, 200, { exists: false });
+        return;
+      }
+      try {
+        await fs.access(path.join(DATA_DIR, path.basename(meta.filename)));
+        sendJson(res, 200, {
+          exists: true,
+          originalName: meta.originalName || 'custom-audio',
+          mimeType: meta.mimeType || 'audio/mpeg',
+          size: meta.size || 0,
+          updatedAt: meta.updatedAt || Date.now(),
+          url: '/api/audio',
+        });
+      } catch {
+        sendJson(res, 200, { exists: false });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/audio') {
+      const meta = await readAudioMeta();
+      if (!meta || !meta.filename) {
+        sendJson(res, 404, { error: 'No custom audio uploaded' });
+        return;
+      }
+      const filePath = path.join(DATA_DIR, path.basename(meta.filename));
+      let stat;
+      try {
+        stat = await fs.stat(filePath);
+      } catch {
+        sendJson(res, 404, { error: 'Audio file missing' });
+        return;
+      }
+      const total = stat.size;
+      const mimeType = meta.mimeType || 'audio/mpeg';
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader)) {
+        const [startRaw, endRaw] = rangeHeader.replace(/^bytes=/i, '').split('-');
+        let start = startRaw ? Number.parseInt(startRaw, 10) : 0;
+        let end = endRaw ? Number.parseInt(endRaw, 10) : total - 1;
+        if (Number.isNaN(start)) start = 0;
+        if (Number.isNaN(end) || end >= total) end = total - 1;
+        if (start > end || start >= total) {
+          res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+          res.end();
+          return;
+        }
+        const chunkLen = end - start + 1;
+        const fh = await fs.open(filePath, 'r');
+        try {
+          const out = Buffer.allocUnsafe(chunkLen);
+          await fh.read(out, 0, chunkLen, start);
+          res.writeHead(206, {
+            'Content-Type': mimeType,
+            'Content-Length': chunkLen,
+            'Content-Range': `bytes ${start}-${end}/${total}`,
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'no-cache',
+          });
+          res.end(out);
+        } finally {
+          await fh.close();
+        }
+        return;
+      }
+      const buf = await fs.readFile(filePath);
+      res.writeHead(200, {
+        'Content-Type': mimeType,
+        'Content-Length': total,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-cache',
+      });
+      res.end(buf);
+      return;
+    }
+
+    if (req.method === 'PUT' && pathname === '/api/audio') {
+      const rawType = String(req.headers['content-type'] || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (!rawType.startsWith('audio/')) {
+        sendJson(res, 400, { error: 'Unsupported audio Content-Type' });
+        return;
+      }
+      const buf = await readBodyBuffer(req, MAX_AUDIO_BYTES);
+      if (buf.length === 0 || buf.length > MAX_AUDIO_BYTES) {
+        sendJson(res, 400, { error: 'Audio size out of range' });
+        return;
+      }
+      const ext = AUDIO_EXT_BY_MIME[rawType] || 'bin';
+      const filename = `custom-audio.${ext}`;
+      const rawNameHeader = req.headers['x-audio-filename'];
+      let originalName = 'custom-audio';
+      if (typeof rawNameHeader === 'string' && rawNameHeader.trim()) {
+        try {
+          originalName = decodeURIComponent(rawNameHeader).slice(0, 120);
+        } catch {
+          originalName = rawNameHeader.slice(0, 120);
+        }
+      }
+      await removeExistingAudioFiles();
+      await fs.writeFile(path.join(DATA_DIR, filename), buf);
+      const meta = {
+        filename,
+        originalName,
+        mimeType: rawType,
+        size: buf.length,
+        updatedAt: Date.now(),
+      };
+      await writeJsonAtomic(AUDIO_META_FILE, meta);
+      sendJson(res, 200, {
+        exists: true,
+        originalName: meta.originalName,
+        mimeType: meta.mimeType,
+        size: meta.size,
+        updatedAt: meta.updatedAt,
+        url: '/api/audio',
+      });
+      return;
+    }
+
+    if (req.method === 'DELETE' && pathname === '/api/audio') {
+      await removeExistingAudioFiles();
+      sendJson(res, 200, { ok: true });
       return;
     }
 

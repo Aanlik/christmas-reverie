@@ -113,6 +113,9 @@ export class HudController {
   private snowToggle: HTMLInputElement;
   private reducedMotionToggle: HTMLInputElement;
   private autoHideHudToggle: HTMLInputElement;
+  private randomFireworksToggle: HTMLInputElement;
+  private autoOpenMemoryToggle: HTMLInputElement;
+  private autoOpenIntervalInput: HTMLInputElement;
   private qualitySelect: HTMLSelectElement;
   private cameraDrawerBtn: HTMLButtonElement;
   private previewToggleBtn: HTMLButtonElement;
@@ -552,6 +555,45 @@ export class HudController {
 
     perfSec.append(perfHeading, qualRow, snowRow, motionRow, autoHideRow, viewActions);
 
+    // 6.5 Atmosphere & Auto-Tour
+    const autoSec = document.createElement('section');
+    autoSec.className = 'drawer-section';
+    const autoHeading = document.createElement('h3');
+    autoHeading.dataset.i18n = 'sectionAutoExperience';
+
+    const randFwRow = this.makeRow('randomFireworksLabel');
+    this.randomFireworksToggle = this.makeCheckbox(
+      initialSettings.randomFireworksEnabled,
+      (checked) => this.cb.onUpdateSettings({ randomFireworksEnabled: checked })
+    );
+    randFwRow.appendChild(this.randomFireworksToggle);
+
+    const autoMemRow = this.makeRow('autoOpenMemoryLabel');
+    this.autoOpenMemoryToggle = this.makeCheckbox(
+      initialSettings.autoOpenMemoryEnabled,
+      (checked) => this.cb.onUpdateSettings({ autoOpenMemoryEnabled: checked })
+    );
+    autoMemRow.appendChild(this.autoOpenMemoryToggle);
+
+    const autoIntRow = this.makeRow('autoOpenIntervalLabel');
+    this.autoOpenIntervalInput = document.createElement('input');
+    this.autoOpenIntervalInput.type = 'number';
+    this.autoOpenIntervalInput.min = '5';
+    this.autoOpenIntervalInput.max = '120';
+    this.autoOpenIntervalInput.step = '1';
+    this.autoOpenIntervalInput.className = 'field-input';
+    this.autoOpenIntervalInput.style.width = '84px';
+    this.autoOpenIntervalInput.value = String(initialSettings.autoOpenMemoryIntervalSec);
+    this.autoOpenIntervalInput.addEventListener('change', () => {
+      const parsed = Math.round(Number(this.autoOpenIntervalInput.value) || 12);
+      const clamped = Math.min(120, Math.max(5, parsed));
+      this.autoOpenIntervalInput.value = String(clamped);
+      this.cb.onUpdateSettings({ autoOpenMemoryIntervalSec: clamped });
+    });
+    autoIntRow.appendChild(this.autoOpenIntervalInput);
+
+    autoSec.append(autoHeading, randFwRow, autoMemRow, autoIntRow);
+
     // 7. Single & Two-Hand Gestures
     const gestSec = document.createElement('section');
     gestSec.className = 'drawer-section';
@@ -712,6 +754,7 @@ export class HudController {
       giftSec,
       soundSec,
       perfSec,
+      autoSec,
       gestSec,
       dataSec
     );
@@ -979,6 +1022,11 @@ export class HudController {
     this.snowToggle.checked = settings.snow;
     this.reducedMotionToggle.checked = settings.reducedMotion;
     this.autoHideHudToggle.checked = settings.autoHideHud;
+    this.randomFireworksToggle.checked = settings.randomFireworksEnabled;
+    this.autoOpenMemoryToggle.checked = settings.autoOpenMemoryEnabled;
+    if (document.activeElement !== this.autoOpenIntervalInput) {
+      this.autoOpenIntervalInput.value = String(settings.autoOpenMemoryIntervalSec);
+    }
     this.qualitySelect.value = settings.quality;
     this.twoHandZoomToggle.checked = settings.twoHandZoomEnabled;
     this.twoHandGlobeToggle.checked = settings.twoHandGlobeEnabled;
