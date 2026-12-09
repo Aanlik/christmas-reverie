@@ -1,0 +1,24 @@
+node_modules/
+dist/
+coverage/
+data/
+.env
+.DS_Store
+*.log
+
+# Personal server configs (kept local only)
+Caddyfile
+compose.server.yaml
+
+# Internal development, planning & test docs (kept local only)
+ACCEPTANCE.md
+AGENTS.md
+ARCHITECTURE.md
+CHANGELOG.md
+DEPLOYMENT.md
+LICENSE_GUIDE.md
+PRD.md
+ROADMAP.md
+START_PROMPT.md
+VISUAL_DESIGN.md
+docs/*.md

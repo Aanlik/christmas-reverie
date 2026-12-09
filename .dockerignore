@@ -1,0 +1,8 @@
+node_modules
+coverage
+data
+.git
+.env
+.DS_Store
+docs
+*.log

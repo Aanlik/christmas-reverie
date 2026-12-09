@@ -1,0 +1,15 @@
+FROM node:24-alpine
+WORKDIR /app
+
+COPY server/index.mjs ./index.mjs
+RUN mkdir -p /data/memories
+
+ENV PORT=3001
+ENV DATA_DIR=/data/memories
+
+EXPOSE 3001
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:3001/api/health >/dev/null 2>&1 || exit 1
+
+CMD ["node", "index.mjs"]

@@ -1,0 +1,7 @@
+your-domain.example.com {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    }
+    reverse_proxy web:80
+}

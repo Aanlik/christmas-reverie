@@ -1,0 +1,33 @@
+services:
+  api:
+    build: !override
+      context: .
+      dockerfile: Dockerfile.server-api
+    image: christmas-reverie-api:3.4.0
+
+  web:
+    build: !override
+      context: .
+      dockerfile: Dockerfile.server-web
+    image: christmas-reverie:3.4.0
+    ports: !reset []
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: christmas-reverie-caddy
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

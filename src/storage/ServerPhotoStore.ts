@@ -1,0 +1,227 @@
+import type { AppSettings, MemoryItem } from '../app/types.ts';
+
+interface ServerMemoryRecord {
+  id: string;
+  title: string;
+  note: string;
+  date?: string;
+  createdAt: number;
+  updatedAt: number;
+  mimeType: string;
+  imageUrl: string;
+}
+
+const HEALTH_TIMEOUT_MS = 3000;
+const SETTINGS_TIMEOUT_MS = 4000;
+const MEMORY_LIST_TIMEOUT_MS = 8000;
+const IMAGE_FETCH_TIMEOUT_MS = 15000;
+const IMAGE_FETCH_CONCURRENCY = 6;
+
+async function fetchWithTimeout(
+  input: string,
+  init: RequestInit = {},
+  timeoutMs = IMAGE_FETCH_TIMEOUT_MS
+): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetch(input, init);
+  }
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
+export class ServerPhotoStore {
+  private available = false;
+
+  async checkAvailability(): Promise<boolean> {
+    if (typeof fetch === 'undefined') {
+      this.available = false;
+      return false;
+    }
+    try {
+      const res = await fetchWithTimeout(
+        '/api/health',
+        { cache: 'no-store' },
+        HEALTH_TIMEOUT_MS
+      );
+      this.available = res.ok;
+    } catch {
+      this.available = false;
+    }
+    return this.available;
+  }
+
+  isAvailable(): boolean {
+    return this.available;
+  }
+
+  async loadSettings(): Promise<Partial<AppSettings> | null> {
+    try {
+      const res = await fetchWithTimeout(
+        '/api/settings',
+        { cache: 'no-store' },
+        SETTINGS_TIMEOUT_MS
+      );
+      if (!res.ok) return null;
+      const data = (await res.json()) as Partial<AppSettings>;
+      if (!data || typeof data !== 'object' || Object.keys(data).length === 0) {
+        return null;
+      }
+      return data;
+    } catch {
+      return null;
+    }
+  }
+
+  async saveSettings(settings: AppSettings): Promise<void> {
+    const res = await fetch('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings),
+    });
+    if (!res.ok) {
+      throw new Error(`Server settings save failed (${res.status})`);
+    }
+  }
+
+  async listMemories(): Promise<MemoryItem[]> {
+    const res = await fetchWithTimeout(
+      '/api/memories',
+      { cache: 'no-store' },
+      MEMORY_LIST_TIMEOUT_MS
+    );
+    if (!res.ok) throw new Error('Failed to list server memories');
+    const records = (await res.json()) as ServerMemoryRecord[];
+    if (records.length === 0) return [];
+
+    const results: Array<MemoryItem | null> = new Array(records.length).fill(null);
+    let nextIdx = 0;
+    const workerCount = Math.min(IMAGE_FETCH_CONCURRENCY, records.length);
+
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (nextIdx < records.length) {
+          const i = nextIdx++;
+          const rec = records[i];
+          try {
+            const imgRes = await fetchWithTimeout(
+              rec.imageUrl,
+              {},
+              IMAGE_FETCH_TIMEOUT_MS
+            );
+            if (!imgRes.ok) continue;
+            const blob = await imgRes.blob();
+            results[i] = {
+              id: rec.id,
+              blob,
+              title: rec.title,
+              note: rec.note,
+              date: rec.date,
+              createdAt: rec.createdAt,
+              updatedAt: rec.updatedAt,
+              isPlaceholder: false,
+            };
+          } catch {
+            // Skip slow or broken photo without blocking remaining memories
+          }
+        }
+      })
+    );
+
+    return results.filter((item): item is MemoryItem => item !== null);
+  }
+
+  async saveMemory(
+    item: MemoryItem,
+    onProgress?: (ratio: number) => void
+  ): Promise<void> {
+    const dataUrl = await blobToDataUrl(item.blob);
+    const body = JSON.stringify({
+      id: item.id,
+      title: item.title,
+      note: item.note,
+      date: item.date,
+      createdAt: item.createdAt,
+      dataUrl,
+    });
+
+    if (typeof XMLHttpRequest !== 'undefined') {
+      await new Promise<void>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/memories');
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            onProgress?.(Math.min(0.98, ev.loaded / ev.total));
+          }
+        };
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            onProgress?.(1);
+            resolve();
+          } else {
+            reject(new Error(`Server save failed (${xhr.status})`));
+          }
+        };
+        xhr.onerror = () => reject(new Error('Network error during upload'));
+        xhr.send(body);
+      });
+      return;
+    }
+
+    const res = await fetch('/api/memories', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    });
+    if (!res.ok) {
+      throw new Error(`Server save failed (${res.status})`);
+    }
+    onProgress?.(1);
+  }
+
+  async updateNote(
+    id: string,
+    title: string,
+    date: string,
+    note: string
+  ): Promise<void> {
+    const res = await fetch(`/api/memories/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title, date, note }),
+    });
+    if (!res.ok) {
+      throw new Error(`Server note update failed (${res.status})`);
+    }
+  }
+
+  async deleteMemory(id: string): Promise<void> {
+    const res = await fetch(`/api/memories/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      throw new Error(`Server delete failed (${res.status})`);
+    }
+  }
+
+  async clearAll(): Promise<void> {
+    const res = await fetch('/api/memories', { method: 'DELETE' });
+    if (!res.ok) {
+      throw new Error(`Server clear failed (${res.status})`);
+    }
+  }
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('Failed to read blob'));
+    reader.readAsDataURL(blob);
+  });
+}
