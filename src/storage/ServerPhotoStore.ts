@@ -29,7 +29,7 @@ const HEALTH_TIMEOUT_MS = 8000;
 const SETTINGS_TIMEOUT_MS = 10000;
 const MEMORY_LIST_TIMEOUT_MS = 15000;
 const IMAGE_FETCH_TIMEOUT_MS = 30000;
-const IMAGE_FETCH_CONCURRENCY = 6;
+const IMAGE_FETCH_CONCURRENCY = 16;
 
 async function fetchWithTimeout(
   input: string,
@@ -155,7 +155,11 @@ export class ServerPhotoStore {
           if (item) {
             results[i] = item;
             loadedCount++;
-            if (onBatch && loadedCount % 4 === 0 && loadedCount < records.length) {
+            if (
+              onBatch &&
+              loadedCount < records.length &&
+              (loadedCount === 3 || (loadedCount > 3 && (loadedCount - 3) % 6 === 0))
+            ) {
               onBatch(results.filter((x): x is MemoryItem => x !== null));
             }
           }

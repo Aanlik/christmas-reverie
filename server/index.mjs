@@ -42,12 +42,19 @@ const AUDIO_EXT_BY_MIME = {
 
 await fs.mkdir(DATA_DIR, { recursive: true });
 
+let cachedIndex = null;
+
 async function readIndex() {
+  if (cachedIndex) {
+    return [...cachedIndex];
+  }
   try {
     const raw = await fs.readFile(INDEX_FILE, 'utf8');
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    cachedIndex = Array.isArray(parsed) ? parsed : [];
+    return [...cachedIndex];
   } catch {
+    cachedIndex = [];
     return [];
   }
 }
@@ -56,6 +63,7 @@ async function writeIndex(items) {
   const tmp = `${INDEX_FILE}.tmp`;
   await fs.writeFile(tmp, JSON.stringify(items, null, 2), 'utf8');
   await fs.rename(tmp, INDEX_FILE);
+  cachedIndex = [...items];
 }
 
 async function readSettings() {
@@ -427,19 +435,35 @@ const server = http.createServer(async (req, res) => {
     }
 
     const imageMatch = pathname.match(/^\/api\/memories\/([^/]+)\/image$/);
-    if (req.method === 'GET' && imageMatch) {
+    if ((req.method === 'GET' || req.method === 'HEAD') && imageMatch) {
       const id = sanitizeId(decodeURIComponent(imageMatch[1]));
       const items = await readIndex();
       const entry = items.find((i) => i.id === id);
       if (!entry) {
-        sendJson(res, 404, { error: 'Not found' });
+        if (req.method === 'HEAD') {
+          res.writeHead(404);
+          res.end();
+        } else {
+          sendJson(res, 404, { error: 'Not found' });
+        }
         return;
       }
       const filePath = path.join(DATA_DIR, entry.filename);
-      const buf = await fs.readFile(filePath);
       const ext = path.extname(entry.filename).slice(1).toLowerCase();
+      const contentType = entry.mimeType || MIME_BY_EXT[ext] || 'image/png';
+      if (req.method === 'HEAD') {
+        const stat = await fs.stat(filePath);
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          'Content-Length': stat.size,
+        });
+        res.end();
+        return;
+      }
+      const buf = await fs.readFile(filePath);
       res.writeHead(200, {
-        'Content-Type': entry.mimeType || MIME_BY_EXT[ext] || 'image/png',
+        'Content-Type': contentType,
         'Cache-Control': 'public, max-age=31536000, immutable',
         'Content-Length': buf.length,
       });

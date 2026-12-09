@@ -27,6 +27,8 @@ export class PhotoGallery3D {
   private closingIndex: number | null = null;
   private closingProgress = 0;
   private loadGeneration = 0;
+  private textureCache = new Map<string, THREE.Texture>();
+  private placeholderTextures: THREE.Texture[] = [];
 
   constructor(scene: THREE.Scene, theme: ThemePalette) {
     this.themeColor = new THREE.Color(theme.accent);
@@ -37,29 +39,55 @@ export class PhotoGallery3D {
     const gen = ++this.loadGeneration;
     if (items.length === 0) {
       this.clearEntries();
+      this.disposeUnusedCachedTextures(new Set());
       return;
     }
 
+    const activeIds = new Set<string>();
     const decoded = await Promise.allSettled(
-      items.map((item) => this.blobToTexture(item.blob))
+      items.map(async (item) => {
+        if (!item.isPlaceholder) {
+          activeIds.add(item.id);
+          const cached = this.textureCache.get(item.id);
+          if (cached) return { texture: cached, fromCache: true };
+        }
+        const tex = await this.blobToTexture(item.blob);
+        return { texture: tex, fromCache: false };
+      })
     );
 
-    const valid: Array<{ item: MemoryItem; texture: THREE.Texture }> = [];
+    const valid: Array<{ item: MemoryItem; texture: THREE.Texture; fromCache: boolean }> = [];
     for (let i = 0; i < decoded.length; i++) {
       const res = decoded[i];
       if (res.status === 'fulfilled') {
-        valid.push({ item: items[i], texture: res.value });
+        valid.push({
+          item: items[i],
+          texture: res.value.texture,
+          fromCache: res.value.fromCache,
+        });
       }
     }
 
     if (gen !== this.loadGeneration) {
       for (const pair of valid) {
-        pair.texture.dispose();
+        if (!pair.fromCache) {
+          pair.texture.dispose();
+        }
       }
       return;
     }
 
     this.clearEntries();
+    this.disposeUnusedCachedTextures(activeIds);
+
+    for (const pair of valid) {
+      if (pair.item.isPlaceholder) {
+        this.placeholderTextures.push(pair.texture);
+      } else if (!pair.fromCache) {
+        this.textureCache.set(pair.item.id, pair.texture);
+      }
+    }
+
     const total = valid.length;
     if (total === 0) return;
 
@@ -177,6 +205,32 @@ export class PhotoGallery3D {
   }
 
   private async blobToTexture(blob: Blob): Promise<THREE.Texture> {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        let bitmap: ImageBitmap;
+        try {
+          bitmap = await createImageBitmap(blob, {
+            imageOrientation: 'flipY',
+            resizeWidth: 512,
+            resizeQuality: 'medium',
+          });
+        } catch {
+          bitmap = await createImageBitmap(blob, {
+            imageOrientation: 'flipY',
+          });
+        }
+        const tex = new THREE.Texture(bitmap);
+        tex.flipY = false;
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.needsUpdate = true;
+        return tex;
+      } catch {
+        // Fallback to HTMLImageElement decoding below
+      }
+    }
+
     const url = URL.createObjectURL(blob);
     try {
       const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -328,6 +382,15 @@ export class PhotoGallery3D {
     return this.entries.length;
   }
 
+  private disposeUnusedCachedTextures(activeIds: Set<string>): void {
+    for (const [id, tex] of this.textureCache.entries()) {
+      if (!activeIds.has(id)) {
+        tex.dispose();
+        this.textureCache.delete(id);
+      }
+    }
+  }
+
   private clearEntries(): void {
     for (const entry of this.entries) {
       entry.group.removeFromParent();
@@ -335,13 +398,20 @@ export class PhotoGallery3D {
       entry.frameMesh.geometry.dispose();
       entry.photoMaterial.dispose();
       entry.frameMaterial.dispose();
-      entry.texture.dispose();
     }
+    for (const tex of this.placeholderTextures) {
+      tex.dispose();
+    }
+    this.placeholderTextures = [];
     this.entries = [];
   }
 
   dispose(): void {
     this.clearEntries();
+    for (const tex of this.textureCache.values()) {
+      tex.dispose();
+    }
+    this.textureCache.clear();
     this.root.removeFromParent();
   }
 }
