@@ -108,6 +108,7 @@ export class AppController {
   private serverSaveTimer: number | null = null;
   private randomFireworksTimer: number | null = null;
   private autoOpenMemoryTimer: number | null = null;
+  private gesturePrewarmTimer: number | null = null;
   private isCurrentFocusAutoOpened = false;
   private lastAutoOpenedIndex: number | null = null;
   private pendingNoteSaves = new Map<
@@ -390,6 +391,10 @@ export class AppController {
     this.renderEngine.start((dt, elapsed) => this.onFrame(dt, elapsed));
 
     void this.loadInitialDataAsync();
+    this.gesturePrewarmTimer = window.setTimeout(() => {
+      this.gesturePrewarmTimer = null;
+      this.gestureService.prewarm();
+    }, 3500);
 
     (window as unknown as Record<string, unknown>).__REVERIE_DEBUG__ = {
       getState: () => this.machine.getSnapshot(),
@@ -1892,6 +1897,10 @@ export class AppController {
     this.flushPendingNoteSaves();
     this.clearRandomFireworks();
     this.clearAutoOpenMemory();
+    if (this.gesturePrewarmTimer !== null) {
+      clearTimeout(this.gesturePrewarmTimer);
+      this.gesturePrewarmTimer = null;
+    }
     window.removeEventListener('beforeunload', this.onBeforeUnload);
     this.detachEarlyGestureListeners();
     this.detachAutoPlayUnlockListeners();

@@ -7,11 +7,21 @@ import {
   type ArbitratorContext,
 } from './GestureArbitrator.ts';
 
-const MEDIAPIPE_CACHE_NAME = 'reverie-mediapipe-v1';
+const MEDIAPIPE_CACHE_NAME = 'reverie-mediapipe-v2';
 let cachedModulePromise: Promise<typeof import('@mediapipe/tasks-vision')> | null =
   null;
 let cachedVisionPromise: Promise<unknown> | null = null;
-let cachedModelBytes: Uint8Array | null = null;
+const assetMemoryCache = new Map<string, Uint8Array>();
+const wasmBlobUrlCache = new Map<string, string>();
+const inFlightAssets = new Map<
+  string,
+  {
+    promise: Promise<Uint8Array>;
+    listeners: Set<(loaded: number, total: number) => void>;
+    loaded: number;
+    total: number;
+  }
+>();
 
 function loadMediaPipeModule() {
   if (!cachedModulePromise) {
@@ -31,38 +41,187 @@ async function getVisionFileset(wasmPath: string) {
   return cachedVisionPromise as ReturnType<typeof FilesetResolver.forVisionTasks>;
 }
 
-async function fetchModelBytes(modelPath: string): Promise<Uint8Array> {
-  if (cachedModelBytes && cachedModelBytes.byteLength > 0) {
-    return cachedModelBytes;
-  }
+async function gunzipBytes(gzBytes: Uint8Array): Promise<Uint8Array> {
+  const ds = new DecompressionStream('gzip');
+  const stream = new Blob([gzBytes.buffer as ArrayBuffer]).stream().pipeThrough(ds);
+  const buf = await new Response(stream).arrayBuffer();
+  return new Uint8Array(buf);
+}
 
-  if (typeof caches !== 'undefined') {
+async function fetchRangeSlice(url: string, start: number, end: number): Promise<Uint8Array> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const cache = await caches.open(MEDIAPIPE_CACHE_NAME);
-      const cached = await cache.match(modelPath);
-      if (cached && cached.ok) {
-        const bytes = new Uint8Array(await cached.arrayBuffer());
-        if (bytes.byteLength > 0) {
-          cachedModelBytes = bytes;
-          return bytes;
-        }
+      const res = await fetch(url, {
+        headers: { Range: `bytes=${start}-${end}` },
+      });
+      if (res.status !== 206 && res.status !== 200) {
+        throw new Error(`Slice HTTP ${res.status}`);
       }
-      const res = await fetch(modelPath);
-      if (!res.ok) throw new Error(`Model fetch failed (${res.status})`);
-      void cache.put(modelPath, res.clone()).catch(() => {});
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      cachedModelBytes = bytes;
+      const buf = await res.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      if (res.status === 200 && bytes.byteLength > end - start + 1) {
+        return bytes.slice(start, end + 1);
+      }
       return bytes;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
+async function downloadSlicedAsset(
+  url: string,
+  concurrency: number,
+  notify: (loaded: number, total: number) => void
+): Promise<Uint8Array> {
+  const canDecompress = typeof DecompressionStream === 'function';
+  if (canDecompress) {
+    try {
+      const gzUrl = `${url}.gz`;
+      const head = await fetch(gzUrl, { method: 'HEAD' });
+      const acceptRanges = head.headers.get('accept-ranges') || '';
+      const contentEnc = head.headers.get('content-encoding') || '';
+      const len = Number.parseInt(head.headers.get('content-length') || '0', 10);
+      if (
+        head.ok &&
+        !contentEnc &&
+        acceptRanges.toLowerCase().includes('bytes') &&
+        Number.isFinite(len) &&
+        len > 256 * 1024
+      ) {
+        const slices = Math.min(8, Math.max(4, concurrency));
+        const partSize = Math.ceil(len / slices);
+        const ranges: Array<{ idx: number; start: number; end: number }> = [];
+        for (let i = 0; i < slices; i++) {
+          const start = i * partSize;
+          if (start >= len) break;
+          const end = Math.min(len - 1, (i + 1) * partSize - 1);
+          ranges.push({ idx: i, start, end });
+        }
+
+        let loaded = 0;
+        notify(0, len);
+        const parts = await Promise.all(
+          ranges.map(async ({ idx, start, end }) => {
+            const bytes = await fetchRangeSlice(gzUrl, start, end);
+            loaded += bytes.byteLength;
+            notify(Math.min(loaded, len), len);
+            return { idx, start, bytes };
+          })
+        );
+        const assembled = new Uint8Array(len);
+        for (const p of parts) {
+          assembled.set(p.bytes, p.start);
+        }
+        return await gunzipBytes(assembled);
+      }
     } catch {
-      // Fall through to plain fetch if Cache Storage is unavailable/restricted
+      // Fall back to direct fetch of uncompressed asset below
     }
   }
 
-  const res = await fetch(modelPath);
-  if (!res.ok) throw new Error(`Model fetch failed (${res.status})`);
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  cachedModelBytes = bytes;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Asset fetch failed (${res.status})`);
+  const total = Number.parseInt(res.headers.get('content-length') || '0', 10) || 1;
+  notify(0, total);
+  const buf = await res.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  notify(bytes.byteLength, Math.max(total, bytes.byteLength));
   return bytes;
+}
+
+async function fetchSlicedAsset(
+  url: string,
+  concurrency = 6,
+  onProgress?: (loaded: number, total: number) => void
+): Promise<Uint8Array> {
+  const mem = assetMemoryCache.get(url);
+  if (mem && mem.byteLength > 0) {
+    onProgress?.(mem.byteLength, mem.byteLength);
+    return mem;
+  }
+
+  const existing = inFlightAssets.get(url);
+  if (existing) {
+    if (onProgress) {
+      existing.listeners.add(onProgress);
+      if (existing.total > 0) {
+        onProgress(existing.loaded, existing.total);
+      }
+    }
+    return existing.promise;
+  }
+
+  const entry = {
+    listeners: new Set<(loaded: number, total: number) => void>(),
+    loaded: 0,
+    total: 1,
+    promise: Promise.resolve(new Uint8Array(0)),
+  };
+  if (onProgress) {
+    entry.listeners.add(onProgress);
+  }
+  const notify = (loaded: number, total: number) => {
+    entry.loaded = loaded;
+    entry.total = total;
+    for (const cb of entry.listeners) {
+      cb(loaded, total);
+    }
+  };
+
+  entry.promise = (async () => {
+    if (typeof caches !== 'undefined') {
+      try {
+        const cache = await caches.open(MEDIAPIPE_CACHE_NAME);
+        const cached = await cache.match(url);
+        if (cached && cached.ok) {
+          const bytes = new Uint8Array(await cached.arrayBuffer());
+          if (bytes.byteLength > 0) {
+            assetMemoryCache.set(url, bytes);
+            notify(bytes.byteLength, bytes.byteLength);
+            return bytes;
+          }
+        }
+      } catch {
+        // Ignore cache read error
+      }
+    }
+
+    const bytes = await downloadSlicedAsset(url, concurrency, notify);
+    assetMemoryCache.set(url, bytes);
+
+    if (typeof caches !== 'undefined') {
+      try {
+        const cache = await caches.open(MEDIAPIPE_CACHE_NAME);
+        await cache.put(
+          url,
+          new Response(bytes.buffer as ArrayBuffer, {
+            headers: { 'Content-Type': 'application/octet-stream' },
+          })
+        );
+      } catch {
+        // Ignore cache write error
+      }
+    }
+    return bytes;
+  })().finally(() => {
+    inFlightAssets.delete(url);
+  });
+
+  inFlightAssets.set(url, entry);
+  return entry.promise;
+}
+
+function getWasmBlobUrl(wasmUrl: string, bytes: Uint8Array): string {
+  const existing = wasmBlobUrlCache.get(wasmUrl);
+  if (existing) return existing;
+  const blobUrl = URL.createObjectURL(
+    new Blob([bytes.buffer as ArrayBuffer], { type: 'application/wasm' })
+  );
+  wasmBlobUrlCache.set(wasmUrl, blobUrl);
+  return blobUrl;
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -90,6 +249,7 @@ export interface GestureDiagnostics {
   confidence: number;
   inferenceHz: number;
   handCount: number;
+  loadProgress?: number;
 }
 
 export interface GestureFeatureFlags {
@@ -134,6 +294,47 @@ export class GestureService {
     return this.status;
   }
 
+  prewarm(): void {
+    const nav = navigator as Navigator & {
+      connection?: { saveData?: boolean; effectiveType?: string };
+    };
+    if (
+      nav.connection?.saveData ||
+      nav.connection?.effectiveType === '2g' ||
+      nav.connection?.effectiveType === 'slow-2g'
+    ) {
+      return;
+    }
+    const { wasmPath, modelPath } = this.resolveAssetPaths();
+    void (async () => {
+      try {
+        const [, vision] = await Promise.all([
+          loadMediaPipeModule(),
+          getVisionFileset(wasmPath),
+        ]);
+        const wasmAbsUrl = new URL(vision.wasmBinaryPath, window.location.href).href;
+        await Promise.allSettled([
+          fetchSlicedAsset(wasmAbsUrl, 6),
+          fetchSlicedAsset(modelPath, 6),
+        ]);
+      } catch {
+        // Ignore silent prewarm errors
+      }
+    })();
+  }
+
+  private resolveAssetPaths(): { wasmPath: string; modelPath: string } {
+    const base =
+      (import.meta as unknown as { env?: { BASE_URL?: string } }).env
+        ?.BASE_URL || './';
+    const wasmPath = new URL('mediapipe/wasm', window.location.href).href;
+    const modelPath = new URL(
+      `${base.endsWith('/') ? base : `${base}/`}mediapipe/models/hand_landmarker.task`,
+      window.location.href
+    ).href;
+    return { wasmPath, modelPath };
+  }
+
   async enable(): Promise<CameraStatus> {
     if (this.running) return this.status;
 
@@ -174,30 +375,50 @@ export class GestureService {
       return this.status;
     }
 
-    this.setStatus('loading-model');
+    this.setStatus('loading-model', 0);
 
     try {
-      const base =
-        (import.meta as unknown as { env?: { BASE_URL?: string } }).env
-          ?.BASE_URL || './';
-      const wasmPath = new URL('mediapipe/wasm', window.location.href).href;
-      const modelPath = new URL(
-        `${base.endsWith('/') ? base : `${base}/`}mediapipe/models/hand_landmarker.task`,
-        window.location.href
-      ).href;
-
-      const [{ HandLandmarker }, vision, modelBytes] = await Promise.all([
+      const { wasmPath, modelPath } = this.resolveAssetPaths();
+      const [{ HandLandmarker }, vision] = await Promise.all([
         loadMediaPipeModule(),
         getVisionFileset(wasmPath),
-        fetchModelBytes(modelPath),
       ]);
+
+      const wasmAbsUrl = new URL(vision.wasmBinaryPath, window.location.href).href;
+      let wasmLoaded = 0;
+      let wasmTotal = 3_000_000;
+      let modelLoaded = 0;
+      let modelTotal = 6_000_000;
+      const emitProgress = () => {
+        const ratio = Math.min(
+          0.98,
+          (wasmLoaded + modelLoaded) / Math.max(1, wasmTotal + modelTotal)
+        );
+        this.setStatus('loading-model', ratio);
+      };
+
+      const [wasmBytes, modelBytes] = await Promise.all([
+        fetchSlicedAsset(wasmAbsUrl, 6, (l, t) => {
+          wasmLoaded = l;
+          wasmTotal = Math.max(t, 1);
+          emitProgress();
+        }),
+        fetchSlicedAsset(modelPath, 6, (l, t) => {
+          modelLoaded = l;
+          modelTotal = Math.max(t, 1);
+          emitProgress();
+        }),
+      ]);
+
+      const wasmBlobUrl = getWasmBlobUrl(wasmAbsUrl, wasmBytes);
+      const localVision = { ...vision, wasmBinaryPath: wasmBlobUrl };
 
       const isMobile =
         typeof navigator !== 'undefined' &&
         /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 
       const createLandmarker = (delegate: 'GPU' | 'CPU') =>
-        HandLandmarker.createFromOptions(vision, {
+        HandLandmarker.createFromOptions(localVision, {
           baseOptions: {
             modelAssetBuffer: modelBytes.slice(),
             delegate,
@@ -370,7 +591,7 @@ export class GestureService {
     this.stream = null;
   }
 
-  private setStatus(next: CameraStatus): void {
+  private setStatus(next: CameraStatus, loadProgress?: number): void {
     this.status = next;
     this.callbacks.onDiagnostics({
       status: next,
@@ -378,6 +599,7 @@ export class GestureService {
       confidence: 0,
       inferenceHz: 0,
       handCount: 0,
+      loadProgress,
     });
   }
 

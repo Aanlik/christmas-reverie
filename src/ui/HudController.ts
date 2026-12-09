@@ -1348,8 +1348,13 @@ export class HudController {
     if (status === 'idle') this.gestureText.textContent = dict.gestureIdle;
     else if (status === 'requesting')
       this.gestureText.textContent = dict.gestureRequesting;
-    else if (status === 'loading-model')
-      this.gestureText.textContent = dict.gestureLoadingModel;
+    else if (status === 'loading-model') {
+      const pct =
+        typeof diag?.loadProgress === 'number'
+          ? ` ${Math.round(diag.loadProgress * 100)}%`
+          : '';
+      this.gestureText.textContent = `${dict.gestureLoadingModel}${pct}`;
+    }
     else if (status === 'denied')
       this.gestureText.textContent = dict.gestureDenied;
     else if (status === 'unavailable')
