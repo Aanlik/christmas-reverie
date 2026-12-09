@@ -53,15 +53,21 @@ export class AudioManager {
 
   async play(): Promise<void> {
     if (!this.ensureContext()) return;
-    if (this.ctx!.state === 'suspended') {
-      await this.ctx!.resume();
-    }
+    const resumePromise =
+      this.ctx!.state === 'suspended' ? this.ctx!.resume() : Promise.resolve();
 
     if (this.usingCustomTrack && this.audioEl) {
       this.stopSynthLoop();
-      await this.audioEl.play();
+      if (!this.mediaSource) {
+        this.mediaSource = this.ctx!.createMediaElementSource(this.audioEl);
+        this.mediaSource.connect(this.masterGain!);
+      }
+      // Trigger HTMLAudioElement.play() synchronously within the same gesture tick
+      const playPromise = this.audioEl.play();
+      await Promise.all([resumePromise, playPromise]);
       this.playing = true;
     } else {
+      await resumePromise;
       this.playing = true;
       this.startSynthLoop();
     }
@@ -126,8 +132,22 @@ export class AudioManager {
     }
   }
 
-  async loadCustomAudioUrl(url: string): Promise<void> {
-    await this.attachAudioSource(url, false);
+  loadCustomAudioUrl(url: string): void {
+    const audio = new Audio();
+    audio.src = url;
+    audio.loop = true;
+    audio.preload = 'metadata';
+    audio.crossOrigin = 'anonymous';
+
+    this.cleanupCustomAudio();
+    this.customObjectUrl = null;
+    this.audioEl = audio;
+    this.mediaSource = null;
+    this.usingCustomTrack = true;
+
+    if (this.playing) {
+      void this.play().catch(() => {});
+    }
   }
 
   private async attachAudioSource(url: string, isObjectUrl: boolean): Promise<void> {

@@ -278,6 +278,9 @@ export class AppController {
       onExportPoster: () => void this.exportPoster(),
       onClearAllData: () => void this.clearAllData(),
       onDismissOnboarding: () => {
+        if (this.pendingAutoPlayUnlock) {
+          this.unlockDefaultAudioOnGesture();
+        }
         if (
           this.settings.holidayMode === 'christmas' &&
           shouldSuggestNewYear()
@@ -417,21 +420,27 @@ export class AppController {
     const serverAvailable =
       serverAvailRes.status === 'fulfilled' && serverAvailRes.value;
 
-    let audioMeta: Awaited<ReturnType<ServerPhotoStore['getAudioMeta']>> | null =
-      null;
+    if (!serverAvailable) {
+      this.brush3D.loadConstellations(this.constellations);
+      this.hud.setWishes(this.wishes);
+      this.hud.setCloudAudioStatus(null, false);
+      try {
+        this.userMemories = await this.db.listMemories();
+      } catch {
+        this.userMemories = [];
+      }
+      try {
+        await this.refreshMemoriesDisplay();
+      } catch {
+        // Keep running even if gallery texture setup partially fails
+      }
+      return;
+    }
 
-    if (serverAvailable) {
-      const [
-        serverSettingsRes,
-        serverConstRes,
-        serverWishesRes,
-        serverMemoriesRes,
-        audioMetaRes,
-      ] = await Promise.allSettled([
+    // Fast path: load settings + audio metadata immediately without waiting for photo downloads
+    const fastSettingsAndAudio = (async () => {
+      const [serverSettingsRes, audioMetaRes] = await Promise.allSettled([
         this.serverPhotos.loadSettings(),
-        this.serverPhotos.listConstellations(),
-        this.serverPhotos.listWishes(),
-        this.serverPhotos.listMemories(),
         this.serverPhotos.getAudioMeta(),
       ]);
 
@@ -443,6 +452,32 @@ export class AppController {
         this.applySyncedSettings(merged);
         void this.db.saveSettings(merged).catch(() => {});
       }
+
+      const audioMeta =
+        audioMetaRes.status === 'fulfilled' ? audioMetaRes.value : null;
+
+      if (audioMeta?.exists && audioMeta.url) {
+        this.cloudAudioName = audioMeta.originalName || 'custom-audio';
+        const useCustom = this.settings.useCustomAudio !== false;
+        this.hud.setCloudAudioStatus(this.cloudAudioName, useCustom);
+        if (useCustom) {
+          const version = audioMeta.updatedAt ? `?v=${audioMeta.updatedAt}` : '';
+          this.audio.loadCustomAudioUrl(`${audioMeta.url}${version}`);
+          await this.startDefaultCustomAudio();
+        }
+      } else {
+        this.hud.setCloudAudioStatus(null, false);
+      }
+    })();
+
+    // Slow path: load constellations, wishes, and photos concurrently in the background
+    const slowSceneData = (async () => {
+      const [serverConstRes, serverWishesRes, serverMemoriesRes] =
+        await Promise.allSettled([
+          this.serverPhotos.listConstellations(),
+          this.serverPhotos.listWishes(),
+          this.serverPhotos.listMemories(),
+        ]);
 
       if (serverConstRes.status === 'fulfilled') {
         if (serverConstRes.value.length > 0) {
@@ -470,42 +505,17 @@ export class AppController {
         }
       }
 
-      if (audioMetaRes.status === 'fulfilled') {
-        audioMeta = audioMetaRes.value;
-      }
-    } else {
+      this.brush3D.loadConstellations(this.constellations);
+      this.hud.setWishes(this.wishes);
+
       try {
-        this.userMemories = await this.db.listMemories();
+        await this.refreshMemoriesDisplay();
       } catch {
-        this.userMemories = [];
+        // Keep running even if gallery texture setup partially fails
       }
-    }
+    })();
 
-    this.brush3D.loadConstellations(this.constellations);
-    this.hud.setWishes(this.wishes);
-
-    try {
-      await this.refreshMemoriesDisplay();
-    } catch {
-      // Keep running even if gallery texture setup partially fails
-    }
-
-    if (audioMeta?.exists && audioMeta.url) {
-      this.cloudAudioName = audioMeta.originalName || 'custom-audio';
-      const useCustom = this.settings.useCustomAudio !== false;
-      this.hud.setCloudAudioStatus(this.cloudAudioName, useCustom);
-      if (useCustom) {
-        try {
-          const version = audioMeta.updatedAt ? `?v=${audioMeta.updatedAt}` : '';
-          await this.audio.loadCustomAudioUrl(`${audioMeta.url}${version}`);
-          await this.startDefaultCustomAudio();
-        } catch {
-          // Ignore audio preload failures
-        }
-      }
-    } else {
-      this.hud.setCloudAudioStatus(null, false);
-    }
+    await Promise.allSettled([fastSettingsAndAudio, slowSceneData]);
   }
 
   private applySyncedSettings(next: AppSettings): void {
@@ -573,6 +583,7 @@ export class AppController {
     try {
       await this.audio.play();
       this.pendingAutoPlayUnlock = false;
+      this.detachAutoPlayUnlockListeners();
       this.hud.updateSceneUI(
         this.machine.getSnapshot().scene,
         this.audio.isPlaying(),
@@ -586,18 +597,24 @@ export class AppController {
     }
   }
 
-  private onUnlockAudio = (): void => {
+  private detachAutoPlayUnlockListeners(): void {
     window.removeEventListener('click', this.onUnlockAudio);
     window.removeEventListener('keydown', this.onUnlockAudio);
     window.removeEventListener('touchend', this.onUnlockAudio);
+  }
+
+  private unlockDefaultAudioOnGesture(): void {
     if (!this.pendingAutoPlayUnlock) return;
-    this.pendingAutoPlayUnlock = false;
     if (this.settings.useCustomAudio === false || !this.audio.isUsingCustomTrack()) {
+      this.pendingAutoPlayUnlock = false;
+      this.detachAutoPlayUnlockListeners();
       return;
     }
+    this.pendingAutoPlayUnlock = false;
     void this.audio
       .play()
       .then(() => {
+        this.detachAutoPlayUnlockListeners();
         this.hud.updateSceneUI(
           this.machine.getSnapshot().scene,
           this.audio.isPlaying(),
@@ -605,8 +622,12 @@ export class AppController {
         );
       })
       .catch(() => {
-        // Ignore if still blocked
+        this.pendingAutoPlayUnlock = true;
       });
+  }
+
+  private onUnlockAudio = (): void => {
+    this.unlockDefaultAudioOnGesture();
   };
 
   private onFrame(dt: number, elapsed: number): void {

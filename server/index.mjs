@@ -274,10 +274,15 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'GET' && pathname === '/api/audio') {
+    if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/audio') {
       const meta = await readAudioMeta();
       if (!meta || !meta.filename) {
-        sendJson(res, 404, { error: 'No custom audio uploaded' });
+        if (req.method === 'HEAD') {
+          res.writeHead(404);
+          res.end();
+        } else {
+          sendJson(res, 404, { error: 'No custom audio uploaded' });
+        }
         return;
       }
       const filePath = path.join(DATA_DIR, path.basename(meta.filename));
@@ -285,11 +290,29 @@ const server = http.createServer(async (req, res) => {
       try {
         stat = await fs.stat(filePath);
       } catch {
-        sendJson(res, 404, { error: 'Audio file missing' });
+        if (req.method === 'HEAD') {
+          res.writeHead(404);
+          res.end();
+        } else {
+          sendJson(res, 404, { error: 'Audio file missing' });
+        }
         return;
       }
       const total = stat.size;
-      const mimeType = meta.mimeType || 'audio/mpeg';
+      const rawMime = meta.mimeType || 'audio/mpeg';
+      const mimeType = rawMime === 'audio/x-m4a' ? 'audio/mp4' : rawMime;
+
+      if (req.method === 'HEAD') {
+        res.writeHead(200, {
+          'Content-Type': mimeType,
+          'Content-Length': total,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-cache',
+        });
+        res.end();
+        return;
+      }
+
       const rangeHeader = req.headers.range;
       if (rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader)) {
         const [startRaw, endRaw] = rangeHeader.replace(/^bytes=/i, '').split('-');
