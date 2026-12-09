@@ -115,7 +115,10 @@ export class AppController {
     { timer: number; title: string; date: string; note: string }
   >();
   private pendingAutoPlayUnlock = false;
+  private userPausedMusic = false;
   private cloudAudioName: string | null = null;
+  private refreshMemoriesInFlight: Promise<void> | null = null;
+  private refreshMemoriesQueued = false;
   private photoFireworkCursor = 0;
   private pointerDownPos: { x: number; y: number } | null = null;
   private activePointers = new Map<
@@ -278,6 +281,7 @@ export class AppController {
       onExportPoster: () => void this.exportPoster(),
       onClearAllData: () => void this.clearAllData(),
       onDismissOnboarding: () => {
+        this.audio.unlockOnUserGesture();
         if (this.pendingAutoPlayUnlock) {
           this.unlockDefaultAudioOnGesture();
         }
@@ -369,6 +373,9 @@ export class AppController {
     window.addEventListener('keydown', this.onUserActivity, { passive: true });
     window.addEventListener('touchstart', this.onUserActivity, { passive: true });
     window.addEventListener('beforeunload', this.onBeforeUnload);
+    window.addEventListener('click', this.onEarlyUserGesture, { passive: true });
+    window.addEventListener('touchend', this.onEarlyUserGesture, { passive: true });
+    window.addEventListener('keydown', this.onEarlyUserGesture, { passive: true });
     this.resetAutoHideTimer();
 
     // Start 3D scene immediately before loading memories so slow/multi-photo clients never block on first paint
@@ -403,12 +410,10 @@ export class AppController {
   }
 
   private async loadInitialDataAsync(): Promise<void> {
-    const [constellationsRes, wishesRes, serverAvailRes] =
-      await Promise.allSettled([
-        this.db.listConstellations(),
-        this.db.listWishes(),
-        this.serverPhotos.checkAvailability(),
-      ]);
+    const [constellationsRes, wishesRes] = await Promise.allSettled([
+      this.db.listConstellations(),
+      this.db.listWishes(),
+    ]);
 
     if (constellationsRes.status === 'fulfilled') {
       this.constellations = constellationsRes.value;
@@ -417,25 +422,8 @@ export class AppController {
       this.wishes = wishesRes.value;
     }
 
-    const serverAvailable =
-      serverAvailRes.status === 'fulfilled' && serverAvailRes.value;
-
-    if (!serverAvailable) {
-      this.brush3D.loadConstellations(this.constellations);
-      this.hud.setWishes(this.wishes);
-      this.hud.setCloudAudioStatus(null, false);
-      try {
-        this.userMemories = await this.db.listMemories();
-      } catch {
-        this.userMemories = [];
-      }
-      try {
-        await this.refreshMemoriesDisplay();
-      } catch {
-        // Keep running even if gallery texture setup partially fails
-      }
-      return;
-    }
+    // Do not wait on /api/health before hitting settings/audio/memories — fire them directly in parallel!
+    void this.serverPhotos.checkAvailability();
 
     // Fast path: load settings + audio metadata immediately without waiting for photo downloads
     const fastSettingsAndAudio = (async () => {
@@ -460,7 +448,7 @@ export class AppController {
         this.cloudAudioName = audioMeta.originalName || 'custom-audio';
         const useCustom = this.settings.useCustomAudio !== false;
         this.hud.setCloudAudioStatus(this.cloudAudioName, useCustom);
-        if (useCustom) {
+        if (useCustom && !this.userPausedMusic) {
           const version = audioMeta.updatedAt ? `?v=${audioMeta.updatedAt}` : '';
           this.audio.loadCustomAudioUrl(`${audioMeta.url}${version}`);
           await this.startDefaultCustomAudio();
@@ -470,19 +458,24 @@ export class AppController {
       }
     })();
 
-    // Slow path: load constellations, wishes, and photos concurrently in the background
+    // Progressive slow path: load constellations, wishes, and photos concurrently without blocking audio/settings
     const slowSceneData = (async () => {
       const [serverConstRes, serverWishesRes, serverMemoriesRes] =
         await Promise.allSettled([
           this.serverPhotos.listConstellations(),
           this.serverPhotos.listWishes(),
-          this.serverPhotos.listMemories(),
+          this.serverPhotos.listMemories((batch) => {
+            if (batch.length > 0) {
+              this.userMemories = batch;
+              void this.scheduleRefreshMemoriesDisplay();
+            }
+          }),
         ]);
 
       if (serverConstRes.status === 'fulfilled') {
         if (serverConstRes.value.length > 0) {
           this.constellations = serverConstRes.value;
-        } else if (this.constellations.length > 0) {
+        } else if (this.constellations.length > 0 && this.serverPhotos.isAvailable()) {
           void this.serverPhotos.saveConstellations(this.constellations);
         }
       }
@@ -490,7 +483,7 @@ export class AppController {
       if (serverWishesRes.status === 'fulfilled') {
         if (serverWishesRes.value.length > 0) {
           this.wishes = serverWishesRes.value;
-        } else if (this.wishes.length > 0) {
+        } else if (this.wishes.length > 0 && this.serverPhotos.isAvailable()) {
           void this.serverPhotos.saveWishes(this.wishes);
         }
       }
@@ -509,7 +502,7 @@ export class AppController {
       this.hud.setWishes(this.wishes);
 
       try {
-        await this.refreshMemoriesDisplay();
+        await this.scheduleRefreshMemoriesDisplay();
       } catch {
         // Keep running even if gallery texture setup partially fails
       }
@@ -578,8 +571,24 @@ export class AppController {
     }
   }
 
+  private onEarlyUserGesture = (): void => {
+    this.detachEarlyGestureListeners();
+    if (!this.userPausedMusic) {
+      this.audio.unlockOnUserGesture();
+    }
+    if (this.pendingAutoPlayUnlock) {
+      this.unlockDefaultAudioOnGesture();
+    }
+  };
+
+  private detachEarlyGestureListeners(): void {
+    window.removeEventListener('click', this.onEarlyUserGesture);
+    window.removeEventListener('touchend', this.onEarlyUserGesture);
+    window.removeEventListener('keydown', this.onEarlyUserGesture);
+  }
+
   private async startDefaultCustomAudio(): Promise<void> {
-    if (!this.audio.isUsingCustomTrack()) return;
+    if (!this.audio.isUsingCustomTrack() || this.userPausedMusic) return;
     try {
       await this.audio.play();
       this.pendingAutoPlayUnlock = false;
@@ -1368,10 +1377,12 @@ export class AppController {
 
   private async toggleMusic(): Promise<void> {
     this.pendingAutoPlayUnlock = false;
-    await this.audio.togglePlay();
+    this.detachEarlyGestureListeners();
+    const playing = await this.audio.togglePlay();
+    this.userPausedMusic = !playing;
     this.hud.updateSceneUI(
       this.machine.getSnapshot().scene,
-      this.audio.isPlaying(),
+      playing,
       this.brushMode
     );
   }
@@ -1669,6 +1680,22 @@ export class AppController {
     this.machine.dispatch({ type: 'CLOSE_FOCUS' });
   }
 
+  private scheduleRefreshMemoriesDisplay(): Promise<void> {
+    if (this.refreshMemoriesInFlight) {
+      this.refreshMemoriesQueued = true;
+      return this.refreshMemoriesInFlight;
+    }
+    this.refreshMemoriesInFlight = (async () => {
+      do {
+        this.refreshMemoriesQueued = false;
+        await this.refreshMemoriesDisplay();
+      } while (this.refreshMemoriesQueued);
+    })().finally(() => {
+      this.refreshMemoriesInFlight = null;
+    });
+    return this.refreshMemoriesInFlight;
+  }
+
   private async refreshMemoriesDisplay(): Promise<void> {
     if (this.userMemories.length > 0) {
       this.activeMemories = [...this.userMemories];
@@ -1840,9 +1867,8 @@ export class AppController {
     this.clearRandomFireworks();
     this.clearAutoOpenMemory();
     window.removeEventListener('beforeunload', this.onBeforeUnload);
-    window.removeEventListener('click', this.onUnlockAudio);
-    window.removeEventListener('keydown', this.onUnlockAudio);
-    window.removeEventListener('touchend', this.onUnlockAudio);
+    this.detachEarlyGestureListeners();
+    this.detachAutoPlayUnlockListeners();
     if (this.serverSaveTimer !== null) {
       clearTimeout(this.serverSaveTimer);
       this.serverSaveTimer = null;

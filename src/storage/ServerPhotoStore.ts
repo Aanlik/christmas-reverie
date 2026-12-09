@@ -25,10 +25,10 @@ interface ServerMemoryRecord {
   imageUrl: string;
 }
 
-const HEALTH_TIMEOUT_MS = 3000;
-const SETTINGS_TIMEOUT_MS = 4000;
-const MEMORY_LIST_TIMEOUT_MS = 8000;
-const IMAGE_FETCH_TIMEOUT_MS = 15000;
+const HEALTH_TIMEOUT_MS = 8000;
+const SETTINGS_TIMEOUT_MS = 10000;
+const MEMORY_LIST_TIMEOUT_MS = 15000;
+const IMAGE_FETCH_TIMEOUT_MS = 30000;
 const IMAGE_FETCH_CONCURRENCY = 6;
 
 async function fetchWithTimeout(
@@ -81,6 +81,7 @@ export class ServerPhotoStore {
         SETTINGS_TIMEOUT_MS
       );
       if (!res.ok) return null;
+      this.available = true;
       const data = (await res.json()) as Partial<AppSettings>;
       if (!data || typeof data !== 'object' || Object.keys(data).length === 0) {
         return null;
@@ -102,45 +103,61 @@ export class ServerPhotoStore {
     }
   }
 
-  async listMemories(): Promise<MemoryItem[]> {
+  async listMemories(onBatch?: (items: MemoryItem[]) => void): Promise<MemoryItem[]> {
     const res = await fetchWithTimeout(
       '/api/memories',
       { cache: 'no-store' },
       MEMORY_LIST_TIMEOUT_MS
     );
     if (!res.ok) throw new Error('Failed to list server memories');
+    this.available = true;
     const records = (await res.json()) as ServerMemoryRecord[];
     if (records.length === 0) return [];
 
     const results: Array<MemoryItem | null> = new Array(records.length).fill(null);
     let nextIdx = 0;
+    let loadedCount = 0;
     const workerCount = Math.min(IMAGE_FETCH_CONCURRENCY, records.length);
+
+    const fetchImageOnce = async (rec: ServerMemoryRecord): Promise<MemoryItem | null> => {
+      const imgRes = await fetchWithTimeout(
+        rec.imageUrl,
+        {},
+        IMAGE_FETCH_TIMEOUT_MS
+      );
+      if (!imgRes.ok) return null;
+      const blob = await imgRes.blob();
+      return {
+        id: rec.id,
+        blob,
+        title: rec.title,
+        note: rec.note,
+        date: rec.date,
+        createdAt: rec.createdAt,
+        updatedAt: rec.updatedAt,
+        isPlaceholder: false,
+      };
+    };
 
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
         while (nextIdx < records.length) {
           const i = nextIdx++;
           const rec = records[i];
-          try {
-            const imgRes = await fetchWithTimeout(
-              rec.imageUrl,
-              {},
-              IMAGE_FETCH_TIMEOUT_MS
-            );
-            if (!imgRes.ok) continue;
-            const blob = await imgRes.blob();
-            results[i] = {
-              id: rec.id,
-              blob,
-              title: rec.title,
-              note: rec.note,
-              date: rec.date,
-              createdAt: rec.createdAt,
-              updatedAt: rec.updatedAt,
-              isPlaceholder: false,
-            };
-          } catch {
-            // Skip slow or broken photo without blocking remaining memories
+          let item: MemoryItem | null = null;
+          for (let attempt = 0; attempt < 2 && !item; attempt++) {
+            try {
+              item = await fetchImageOnce(rec);
+            } catch {
+              // Retry once on transient network/timeout error
+            }
+          }
+          if (item) {
+            results[i] = item;
+            loadedCount++;
+            if (onBatch && loadedCount % 4 === 0 && loadedCount < records.length) {
+              onBatch(results.filter((x): x is MemoryItem => x !== null));
+            }
           }
         }
       })
@@ -290,6 +307,7 @@ export class ServerPhotoStore {
         SETTINGS_TIMEOUT_MS
       );
       if (!res.ok) return { exists: false };
+      this.available = true;
       return (await res.json()) as ServerAudioMeta;
     } catch {
       return { exists: false };

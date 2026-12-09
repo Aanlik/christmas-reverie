@@ -8,6 +8,7 @@ export class AudioManager {
   private mediaSource: MediaElementAudioSourceNode | null = null;
   private customObjectUrl: string | null = null;
   private usingCustomTrack = false;
+  private gestureUnlocked = false;
 
   private synthTimer: number | null = null;
   private noteIndex = 0;
@@ -58,10 +59,7 @@ export class AudioManager {
 
     if (this.usingCustomTrack && this.audioEl) {
       this.stopSynthLoop();
-      if (!this.mediaSource) {
-        this.mediaSource = this.ctx!.createMediaElementSource(this.audioEl);
-        this.mediaSource.connect(this.masterGain!);
-      }
+      this.ensureMediaSource();
       // Trigger HTMLAudioElement.play() synchronously within the same gesture tick
       const playPromise = this.audioEl.play();
       await Promise.all([resumePromise, playPromise]);
@@ -119,13 +117,65 @@ export class AudioManager {
     return this.usingCustomTrack && Boolean(this.audioEl);
   }
 
+  isGestureUnlocked(): boolean {
+    return this.gestureUnlocked;
+  }
+
+  unlockOnUserGesture(): void {
+    if (!this.ensureContext()) return;
+    if (this.ctx!.state === 'suspended') {
+      void this.ctx!.resume().catch(() => {});
+    }
+    this.gestureUnlocked = true;
+
+    if (this.usingCustomTrack && this.audioEl) {
+      if (!this.playing) {
+        void this.play().catch(() => {});
+      }
+      return;
+    }
+
+    if (!this.audioEl) {
+      const audio = this.ensureAudioElement();
+      this.ensureMediaSource();
+      const silentUrl = this.createSilentWavBlobUrl();
+      this.revokeCustomObjectUrl();
+      this.customObjectUrl = silentUrl;
+      audio.loop = false;
+      audio.src = silentUrl;
+      const p = audio.play();
+      void p
+        .then(() => {
+          if (!this.usingCustomTrack && this.audioEl === audio) {
+            audio.pause();
+            audio.currentTime = 0;
+            this.revokeCustomObjectUrl();
+          }
+        })
+        .catch(() => {
+          // Ignore if gesture did not unlock media element
+        });
+    }
+  }
+
   async loadCustomAudio(file: File): Promise<void> {
     if (file.size <= 0 || file.size > 30 * 1024 * 1024) {
       throw new Error('Audio file exceeds 30MB limit');
     }
     const url = URL.createObjectURL(file);
     try {
-      await this.attachAudioSource(url, true);
+      await this.probeAudioUrl(url);
+      const audio = this.ensureAudioElement();
+      this.revokeCustomObjectUrl();
+      this.customObjectUrl = url;
+      audio.loop = true;
+      audio.preload = 'auto';
+      audio.src = url;
+      audio.load();
+      this.usingCustomTrack = true;
+      if (this.playing) {
+        await this.play();
+      }
     } catch (err) {
       URL.revokeObjectURL(url);
       throw err;
@@ -133,16 +183,12 @@ export class AudioManager {
   }
 
   loadCustomAudioUrl(url: string): void {
-    const audio = new Audio();
-    audio.src = url;
+    const audio = this.ensureAudioElement();
+    this.revokeCustomObjectUrl();
     audio.loop = true;
-    audio.preload = 'metadata';
-    audio.crossOrigin = 'anonymous';
-
-    this.cleanupCustomAudio();
-    this.customObjectUrl = null;
-    this.audioEl = audio;
-    this.mediaSource = null;
+    audio.preload = 'auto';
+    audio.src = url;
+    audio.load();
     this.usingCustomTrack = true;
 
     if (this.playing) {
@@ -150,48 +196,81 @@ export class AudioManager {
     }
   }
 
-  private async attachAudioSource(url: string, isObjectUrl: boolean): Promise<void> {
+  private ensureAudioElement(): HTMLAudioElement {
+    if (!this.audioEl) {
+      const audio = new Audio();
+      audio.loop = true;
+      audio.preload = 'auto';
+      audio.crossOrigin = 'anonymous';
+      this.audioEl = audio;
+    }
+    return this.audioEl;
+  }
+
+  private ensureMediaSource(): void {
+    if (!this.ctx || !this.masterGain || !this.audioEl || this.mediaSource) {
+      return;
+    }
+    this.mediaSource = this.ctx.createMediaElementSource(this.audioEl);
+    this.mediaSource.connect(this.masterGain);
+  }
+
+  private async probeAudioUrl(url: string): Promise<void> {
     if (!this.ensureContext()) {
       throw new Error('Web Audio unavailable');
     }
-
-    const audio = new Audio();
-    audio.src = url;
-    audio.loop = true;
-    audio.preload = isObjectUrl ? 'auto' : 'metadata';
-    audio.crossOrigin = 'anonymous';
+    const probe = new Audio();
+    probe.src = url;
+    probe.preload = 'auto';
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
-        audio.onloadedmetadata = null;
-        audio.oncanplay = null;
-        audio.oncanplaythrough = null;
-        audio.onerror = null;
+        probe.oncanplay = null;
+        probe.oncanplaythrough = null;
+        probe.onerror = null;
+        probe.src = '';
       };
       const done = () => {
         cleanup();
         resolve();
       };
-      if (!isObjectUrl) {
-        audio.onloadedmetadata = done;
-      }
-      audio.oncanplay = done;
-      audio.oncanplaythrough = done;
-      audio.onerror = () => {
+      probe.oncanplay = done;
+      probe.oncanplaythrough = done;
+      probe.onerror = () => {
         cleanup();
         reject(new Error('Audio decode failed'));
       };
     });
+  }
 
-    this.cleanupCustomAudio();
-    this.customObjectUrl = isObjectUrl ? url : null;
-    this.audioEl = audio;
-    this.mediaSource = this.ctx!.createMediaElementSource(audio);
-    this.mediaSource.connect(this.masterGain!);
-    this.usingCustomTrack = true;
+  private createSilentWavBlobUrl(): string {
+    // 44-byte minimal PCM mono WAV with 2 silent samples
+    const buf = new ArrayBuffer(48);
+    const view = new DataView(buf);
+    const writeStr = (offset: number, s: string) => {
+      for (let i = 0; i < s.length; i++) {
+        view.setUint8(offset + i, s.charCodeAt(i));
+      }
+    };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 40, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 8000, true);
+    view.setUint32(28, 16000, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, 4, true);
+    return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  }
 
-    if (this.playing) {
-      this.stopSynthLoop();
-      await this.audioEl.play();
+  private revokeCustomObjectUrl(): void {
+    if (this.customObjectUrl) {
+      URL.revokeObjectURL(this.customObjectUrl);
+      this.customObjectUrl = null;
     }
   }
 
@@ -283,10 +362,7 @@ export class AudioManager {
       this.audioEl.src = '';
       this.audioEl = null;
     }
-    if (this.customObjectUrl) {
-      URL.revokeObjectURL(this.customObjectUrl);
-      this.customObjectUrl = null;
-    }
+    this.revokeCustomObjectUrl();
   }
 
   dispose(): void {
