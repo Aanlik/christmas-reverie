@@ -333,6 +333,15 @@ export class MemoryCardModal {
     return this.backdrop.classList.contains('open');
   }
 
+  upgradeImageBlob(itemId: string, blob: Blob): void {
+    if (!this.currentItem || this.currentItem.id !== itemId || !this.isOpen()) {
+      return;
+    }
+    this.revokeCurrentUrl();
+    this.currentUrl = URL.createObjectURL(blob);
+    this.imgEl.src = this.currentUrl;
+  }
+
   isFlipped(): boolean {
     return this.flipped;
   }

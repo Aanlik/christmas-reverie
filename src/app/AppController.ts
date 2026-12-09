@@ -790,6 +790,19 @@ export class AppController {
           autoFlip: true,
           reducedMotion: this.settings.reducedMotion,
         });
+        if (item.fullImageUrl && !item.fullLoaded) {
+          const fullUrl = item.fullImageUrl;
+          void this.serverPhotos
+            .fetchFullImage(fullUrl)
+            .then((fullBlob) => {
+              item.blob = fullBlob;
+              item.fullLoaded = true;
+              this.cardModal.upgradeImageBlob(item.id, fullBlob);
+            })
+            .catch(() => {
+              // Keep thumbnail visible if full-res fetch fails
+            });
+        }
       }
     } else if (next.scene === 'FIREWORKS') {
       this.renderEngine.setCameraViewMode('orbit');
@@ -1206,6 +1219,18 @@ export class AppController {
   }
 
   private async exportBackup(): Promise<void> {
+    await Promise.all(
+      this.userMemories.map(async (item) => {
+        if (item.fullImageUrl && !item.fullLoaded) {
+          try {
+            item.blob = await this.serverPhotos.fetchFullImage(item.fullImageUrl);
+            item.fullLoaded = true;
+          } catch {
+            // Keep existing blob if full fetch fails
+          }
+        }
+      })
+    );
     const bundle = await createBackupBundle(
       this.settings,
       this.userMemories,

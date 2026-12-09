@@ -23,6 +23,7 @@ interface ServerMemoryRecord {
   updatedAt: number;
   mimeType: string;
   imageUrl: string;
+  thumbUrl?: string;
 }
 
 const HEALTH_TIMEOUT_MS = 8000;
@@ -120,8 +121,9 @@ export class ServerPhotoStore {
     const workerCount = Math.min(IMAGE_FETCH_CONCURRENCY, records.length);
 
     const fetchImageOnce = async (rec: ServerMemoryRecord): Promise<MemoryItem | null> => {
+      const targetUrl = rec.thumbUrl || rec.imageUrl;
       const imgRes = await fetchWithTimeout(
-        rec.imageUrl,
+        targetUrl,
         {},
         IMAGE_FETCH_TIMEOUT_MS
       );
@@ -136,6 +138,8 @@ export class ServerPhotoStore {
         createdAt: rec.createdAt,
         updatedAt: rec.updatedAt,
         isPlaceholder: false,
+        fullImageUrl: rec.thumbUrl ? rec.imageUrl : undefined,
+        fullLoaded: !rec.thumbUrl,
       };
     };
 
@@ -168,6 +172,14 @@ export class ServerPhotoStore {
     );
 
     return results.filter((item): item is MemoryItem => item !== null);
+  }
+
+  async fetchFullImage(url: string): Promise<Blob> {
+    const res = await fetchWithTimeout(url, {}, IMAGE_FETCH_TIMEOUT_MS);
+    if (!res.ok) {
+      throw new Error(`Full image fetch failed (${res.status})`);
+    }
+    return await res.blob();
   }
 
   async saveMemory(

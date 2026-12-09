@@ -228,4 +228,49 @@ describe('Enhancements: Settings, Crystal Globe Scale, Card Auto-Flip, Server Sy
       globalThis.fetch = origFetch;
     }
   });
+
+  it('fetches thumbUrl first in listMemories and upgrades via fetchFullImage', async () => {
+    const origFetch = globalThis.fetch;
+    const requested: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requested.push(url);
+      if (url === '/api/memories') {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'm1',
+              title: 'Snow',
+              note: '',
+              createdAt: 1,
+              updatedAt: 1,
+              mimeType: 'image/jpeg',
+              imageUrl: '/api/memories/m1/image',
+              thumbUrl: '/api/memories/m1/thumb',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url === '/api/memories/m1/thumb') {
+        return new Response(new Blob(['thumb'], { type: 'image/jpeg' }), { status: 200 });
+      }
+      return new Response(new Blob(['full-res-img'], { type: 'image/jpeg' }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const store = new ServerPhotoStore();
+      const items = await store.listMemories();
+      expect(items).toHaveLength(1);
+      expect(items[0].fullImageUrl).toBe('/api/memories/m1/image');
+      expect(items[0].fullLoaded).toBe(false);
+      expect(requested).toEqual(['/api/memories', '/api/memories/m1/thumb']);
+
+      const fullBlob = await store.fetchFullImage(items[0].fullImageUrl!);
+      expect(fullBlob.size).toBeGreaterThan(5);
+      expect(requested).toContain('/api/memories/m1/image');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

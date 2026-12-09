@@ -32,6 +32,8 @@ export interface MemoryItem {
   createdAt: number;
   updatedAt: number;
   isPlaceholder?: boolean;
+  fullImageUrl?: string;
+  fullLoaded?: boolean;
 }
 
 export interface ConstellationItem {

@@ -1,6 +1,11 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const AUDIO_CHUNK_BYTES = 256 * 1024;
 
 const PORT = Number(process.env.PORT || 3001);
 const DATA_DIR = process.env.DATA_DIR || '/data/memories';
@@ -114,6 +119,92 @@ async function removeExistingAudioFiles() {
     await fs.rm(path.join(DATA_DIR, path.basename(meta.filename)), { force: true });
   }
   await fs.rm(AUDIO_META_FILE, { force: true });
+}
+
+const thumbInFlight = new Map();
+
+function getThumbPath(id) {
+  return path.join(DATA_DIR, `${id}.thumb.jpg`);
+}
+
+async function ensureThumb(id, origPath) {
+  const thumbPath = getThumbPath(id);
+  try {
+    await fs.access(thumbPath);
+    return thumbPath;
+  } catch {
+    // Generate below
+  }
+  if (thumbInFlight.has(id)) {
+    return thumbInFlight.get(id);
+  }
+  const job = (async () => {
+    const tmpThumb = `${thumbPath}.tmp.jpg`;
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', origPath, '-vf', "scale='min(380,iw)':-2", '-q:v', '6', tmpThumb],
+        { timeout: 15000 }
+      );
+      await fs.rename(tmpThumb, thumbPath);
+      return thumbPath;
+    } catch {
+      await fs.rm(tmpThumb, { force: true }).catch(() => {});
+      return null;
+    } finally {
+      thumbInFlight.delete(id);
+    }
+  })();
+  thumbInFlight.set(id, job);
+  return job;
+}
+
+async function optimizeAudioFile(srcPath, targetPath) {
+  const tmpOut = `${targetPath}.tmp.m4a`;
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', '-i', srcPath, '-vn', '-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-movflags', '+faststart', tmpOut],
+      { timeout: 45000 }
+    );
+    const stat = await fs.stat(tmpOut);
+    if (stat.size > 0) {
+      await fs.rename(tmpOut, targetPath);
+      return stat.size;
+    }
+    await fs.rm(tmpOut, { force: true }).catch(() => {});
+    return null;
+  } catch {
+    await fs.rm(tmpOut, { force: true }).catch(() => {});
+    return null;
+  }
+}
+
+async function optimizeExistingAudioOnBoot() {
+  const meta = await readAudioMeta();
+  if (!meta || !meta.filename || meta.optimized) return;
+  const srcPath = path.join(DATA_DIR, path.basename(meta.filename));
+  try {
+    await fs.access(srcPath);
+  } catch {
+    return;
+  }
+  const targetFilename = 'custom-audio.m4a';
+  const targetPath = path.join(DATA_DIR, targetFilename);
+  const newSize = await optimizeAudioFile(srcPath, targetPath);
+  if (newSize && newSize > 0) {
+    if (meta.filename !== targetFilename) {
+      await fs.rm(srcPath, { force: true }).catch(() => {});
+    }
+    await writeJsonAtomic(AUDIO_META_FILE, {
+      ...meta,
+      filename: targetFilename,
+      mimeType: 'audio/mp4',
+      size: newSize,
+      optimized: true,
+      updatedAt: Date.now(),
+    });
+  }
 }
 
 function sendJson(res, status, data) {
@@ -325,7 +416,9 @@ const server = http.createServer(async (req, res) => {
       if (rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader)) {
         const [startRaw, endRaw] = rangeHeader.replace(/^bytes=/i, '').split('-');
         let start = startRaw ? Number.parseInt(startRaw, 10) : 0;
-        let end = endRaw ? Number.parseInt(endRaw, 10) : total - 1;
+        let end = endRaw
+          ? Number.parseInt(endRaw, 10)
+          : Math.min(total - 1, start + AUDIO_CHUNK_BYTES - 1);
         if (Number.isNaN(start)) start = 0;
         if (Number.isNaN(end) || end >= total) end = total - 1;
         if (start > end || start >= total) {
@@ -388,12 +481,33 @@ const server = http.createServer(async (req, res) => {
         }
       }
       await removeExistingAudioFiles();
-      await fs.writeFile(path.join(DATA_DIR, filename), buf);
+      const rawPath = path.join(DATA_DIR, filename);
+      await fs.writeFile(rawPath, buf);
+
+      let finalFilename = filename;
+      let finalMime = rawType === 'audio/x-m4a' ? 'audio/mp4' : rawType;
+      let finalSize = buf.length;
+      let optimized = false;
+
+      const optFilename = 'custom-audio.m4a';
+      const optPath = path.join(DATA_DIR, optFilename);
+      const optSize = await optimizeAudioFile(rawPath, optPath);
+      if (optSize && optSize > 0) {
+        if (rawPath !== optPath) {
+          await fs.rm(rawPath, { force: true }).catch(() => {});
+        }
+        finalFilename = optFilename;
+        finalMime = 'audio/mp4';
+        finalSize = optSize;
+        optimized = true;
+      }
+
       const meta = {
-        filename,
+        filename: finalFilename,
         originalName,
-        mimeType: rawType,
-        size: buf.length,
+        mimeType: finalMime,
+        size: finalSize,
+        optimized,
         updatedAt: Date.now(),
       };
       await writeJsonAtomic(AUDIO_META_FILE, meta);
@@ -429,8 +543,50 @@ const server = http.createServer(async (req, res) => {
           updatedAt: item.updatedAt,
           mimeType: item.mimeType,
           imageUrl: `/api/memories/${encodeURIComponent(item.id)}/image`,
+          thumbUrl: `/api/memories/${encodeURIComponent(item.id)}/thumb`,
         }))
       );
+      return;
+    }
+
+    const thumbMatch = pathname.match(/^\/api\/memories\/([^/]+)\/thumb$/);
+    if ((req.method === 'GET' || req.method === 'HEAD') && thumbMatch) {
+      const id = sanitizeId(decodeURIComponent(thumbMatch[1]));
+      const items = await readIndex();
+      const entry = items.find((i) => i.id === id);
+      if (!entry) {
+        if (req.method === 'HEAD') {
+          res.writeHead(404);
+          res.end();
+        } else {
+          sendJson(res, 404, { error: 'Not found' });
+        }
+        return;
+      }
+      const origPath = path.join(DATA_DIR, entry.filename);
+      const thumbPath = await ensureThumb(id, origPath);
+      const servePath = thumbPath || origPath;
+      const ext = path.extname(entry.filename).slice(1).toLowerCase();
+      const contentType = thumbPath
+        ? 'image/jpeg'
+        : entry.mimeType || MIME_BY_EXT[ext] || 'image/png';
+      if (req.method === 'HEAD') {
+        const stat = await fs.stat(servePath);
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          'Content-Length': stat.size,
+        });
+        res.end();
+        return;
+      }
+      const buf = await fs.readFile(servePath);
+      res.writeHead(200, {
+        'Content-Type': contentType,
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Content-Length': buf.length,
+      });
+      res.end(buf);
       return;
     }
 
@@ -505,7 +661,9 @@ const server = http.createServer(async (req, res) => {
         sanitizeId(payload.id) ||
         `mem_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const filename = `${id}.${ext}`;
-      await fs.writeFile(path.join(DATA_DIR, filename), imgBuf);
+      const origPath = path.join(DATA_DIR, filename);
+      await fs.writeFile(origPath, imgBuf);
+      void ensureThumb(id, origPath);
 
       const now = Date.now();
       const record = {
@@ -529,6 +687,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 201, {
         ...record,
         imageUrl: `/api/memories/${encodeURIComponent(id)}/image`,
+        thumbUrl: `/api/memories/${encodeURIComponent(id)}/thumb`,
       });
       return;
     }
@@ -573,6 +732,7 @@ const server = http.createServer(async (req, res) => {
           const [removed] = items.splice(idx, 1);
           await writeIndex(items);
           await fs.rm(path.join(DATA_DIR, removed.filename), { force: true });
+          await fs.rm(getThumbPath(removed.id), { force: true });
         }
         sendJson(res, 200, { ok: true });
         return;
@@ -583,6 +743,7 @@ const server = http.createServer(async (req, res) => {
       const items = await readIndex();
       for (const item of items) {
         await fs.rm(path.join(DATA_DIR, item.filename), { force: true });
+        await fs.rm(getThumbPath(item.id), { force: true });
       }
       await writeIndex([]);
       sendJson(res, 200, { ok: true });
@@ -601,4 +762,5 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Memory API listening on :${PORT}, data dir: ${DATA_DIR}`);
+  void optimizeExistingAudioOnBoot();
 });
