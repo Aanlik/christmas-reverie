@@ -10,6 +10,8 @@
 [![Vite](https://img.shields.io/badge/Vite-6.2-646CFF.svg)](https://vitejs.dev/)
 [![MediaPipe](https://img.shields.io/badge/MediaPipe-Local_Offline-00897B.svg)](https://developers.google.com/mediapipe)
 
+在线预览（GitHub Pages · 纯浏览器本地存储模式）：<https://aanlik.github.io/christmas-reverie/>
+
 </div>
 
 ---
