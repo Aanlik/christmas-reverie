@@ -283,7 +283,8 @@ export class PhotoGallery3D {
     clientX: number,
     clientY: number,
     domElement: HTMLElement,
-    camera: THREE.Camera
+    camera: THREE.Camera,
+    isTouch = false
   ): number | null {
     const rect = domElement.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
@@ -293,9 +294,37 @@ export class PhotoGallery3D {
 
     const targets = this.entries.map((e) => e.photoMesh);
     const hits = this.raycaster.intersectObjects(targets, false);
-    if (hits.length === 0) return null;
-    const idx = hits[0].object.userData?.memoryIndex;
-    return typeof idx === 'number' ? idx : null;
+    if (hits.length > 0) {
+      const idx = hits[0].object.userData?.memoryIndex;
+      return typeof idx === 'number' ? idx : null;
+    }
+
+    // Screen-space proximity fallback so small/distant photos are easily tappable on mobile
+    const hitRadiusPx = isTouch ? 44 : 16;
+    const worldPos = new THREE.Vector3();
+    const projected = new THREE.Vector3();
+    let bestIdx: number | null = null;
+    let bestScore = Infinity;
+
+    for (let i = 0; i < this.entries.length; i++) {
+      const entry = this.entries[i];
+      entry.group.getWorldPosition(worldPos);
+      projected.copy(worldPos).project(camera);
+      if (projected.z < -1 || projected.z > 1) continue;
+
+      const sx = rect.left + (projected.x * 0.5 + 0.5) * rect.width;
+      const sy = rect.top + (-projected.y * 0.5 + 0.5) * rect.height;
+      const distPx = Math.hypot(clientX - sx, clientY - sy);
+      if (distPx <= hitRadiusPx) {
+        const camDist = worldPos.distanceTo(camera.position);
+        const score = distPx + camDist * 0.25;
+        if (score < bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+    }
+    return bestIdx;
   }
 
   update(

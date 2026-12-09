@@ -482,21 +482,17 @@ button:focus-visible {
   gap: 12px;
   perspective: 1200px;
   transform: scale(1) translateZ(0);
-  filter: blur(0px);
   transition: transform 0.46s cubic-bezier(0.16, 1, 0.3, 1),
-    opacity 0.34s ease,
-    filter 0.38s ease;
+    opacity 0.34s ease;
 }
 
 .memory-modal-backdrop.opening .memory-card-shell {
   transform: scale(0.26) translateZ(-420px);
-  filter: blur(8px);
 }
 
 .memory-modal-backdrop.closing .memory-card-shell {
   transform: scale(0.22) translateZ(-380px);
   opacity: 0;
-  filter: blur(8px);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -511,6 +507,7 @@ button:focus-visible {
   position: relative;
   width: 100%;
   min-height: 430px;
+  -webkit-transform-style: preserve-3d;
   transform-style: preserve-3d;
   transition: transform 0.48s cubic-bezier(0.22, 1, 0.36, 1);
   touch-action: pan-y;
@@ -523,6 +520,7 @@ button:focus-visible {
 .memory-face {
   position: absolute;
   inset: 0;
+  -webkit-backface-visibility: hidden;
   backface-visibility: hidden;
   border-radius: 18px;
   border: 1px solid var(--ui-border);
@@ -535,11 +533,25 @@ button:focus-visible {
   box-shadow: 0 22px 60px rgba(0, 0, 0, 0.55);
 }
 
+.memory-face-front {
+  transform: rotateY(0deg) translateZ(1px);
+  pointer-events: auto;
+}
+
+.memory-card-inner.flipped .memory-face-front {
+  pointer-events: none;
+}
+
 .memory-face-back {
-  transform: rotateY(180deg);
+  transform: rotateY(180deg) translateZ(1px);
   background: linear-gradient(160deg, #faf5eb 0%, #efe5d5 100%);
   color: #2b241d;
   user-select: text;
+  pointer-events: none;
+}
+
+.memory-card-inner.flipped .memory-face-back {
+  pointer-events: auto;
 }
 
 .memory-face-back .field-input,
@@ -792,8 +804,23 @@ button:focus-visible {
 
 @media (max-width: 768px) {
   .hud-header {
-    top: max(96px, calc(env(safe-area-inset-top) + 92px));
-    max-width: 92vw;
+    top: max(92px, calc(env(safe-area-inset-top) + 88px));
+    width: 94vw;
+    max-width: 94vw;
+  }
+  .hud-title {
+    font-size: clamp(1.15rem, 5.2vw, 1.45rem);
+    letter-spacing: 0.1em;
+    white-space: nowrap;
+  }
+  .hud-greeting {
+    margin-top: 4px;
+    font-size: clamp(0.68rem, 3.1vw, 0.82rem);
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
   }
   .top-right-actions {
     top: max(10px, env(safe-area-inset-top));

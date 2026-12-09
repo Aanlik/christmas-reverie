@@ -7,6 +7,83 @@ import {
   type ArbitratorContext,
 } from './GestureArbitrator.ts';
 
+const MEDIAPIPE_CACHE_NAME = 'reverie-mediapipe-v1';
+let cachedModulePromise: Promise<typeof import('@mediapipe/tasks-vision')> | null =
+  null;
+let cachedVisionPromise: Promise<unknown> | null = null;
+let cachedModelBytes: Uint8Array | null = null;
+
+function loadMediaPipeModule() {
+  if (!cachedModulePromise) {
+    cachedModulePromise = import('@mediapipe/tasks-vision');
+  }
+  return cachedModulePromise;
+}
+
+async function getVisionFileset(wasmPath: string) {
+  const { FilesetResolver } = await loadMediaPipeModule();
+  if (!cachedVisionPromise) {
+    cachedVisionPromise = FilesetResolver.forVisionTasks(wasmPath).catch((err) => {
+      cachedVisionPromise = null;
+      throw err;
+    });
+  }
+  return cachedVisionPromise as ReturnType<typeof FilesetResolver.forVisionTasks>;
+}
+
+async function fetchModelBytes(modelPath: string): Promise<Uint8Array> {
+  if (cachedModelBytes && cachedModelBytes.byteLength > 0) {
+    return cachedModelBytes;
+  }
+
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(MEDIAPIPE_CACHE_NAME);
+      const cached = await cache.match(modelPath);
+      if (cached && cached.ok) {
+        const bytes = new Uint8Array(await cached.arrayBuffer());
+        if (bytes.byteLength > 0) {
+          cachedModelBytes = bytes;
+          return bytes;
+        }
+      }
+      const res = await fetch(modelPath);
+      if (!res.ok) throw new Error(`Model fetch failed (${res.status})`);
+      void cache.put(modelPath, res.clone()).catch(() => {});
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      cachedModelBytes = bytes;
+      return bytes;
+    } catch {
+      // Fall through to plain fetch if Cache Storage is unavailable/restricted
+    }
+  }
+
+  const res = await fetch(modelPath);
+  if (!res.ok) throw new Error(`Model fetch failed (${res.status})`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  cachedModelBytes = bytes;
+  return bytes;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(
+      () => reject(new Error('Operation timed out')),
+      ms
+    );
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 export interface GestureDiagnostics {
   status: CameraStatus;
   pose: GestureKind;
@@ -109,42 +186,43 @@ export class GestureService {
         window.location.href
       ).href;
 
-      const { FilesetResolver, HandLandmarker } = await import(
-        '@mediapipe/tasks-vision'
-      );
-      const vision = await FilesetResolver.forVisionTasks(wasmPath);
-      this.handLandmarker = await HandLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: modelPath,
-          delegate: 'GPU',
-        },
-        runningMode: 'VIDEO',
-        numHands: 2,
-        minHandDetectionConfidence: 0.6,
-        minHandPresenceConfidence: 0.55,
-        minTrackingConfidence: 0.55,
-      });
-    } catch {
-      try {
-        const wasmPath = new URL('mediapipe/wasm', window.location.href).href;
-        const modelPath = new URL(
-          'mediapipe/models/hand_landmarker.task',
-          window.location.href
-        ).href;
-        const { FilesetResolver, HandLandmarker } = await import(
-        '@mediapipe/tasks-vision'
-      );
-      const vision = await FilesetResolver.forVisionTasks(wasmPath);
-        this.handLandmarker = await HandLandmarker.createFromOptions(vision, {
-          baseOptions: { modelAssetPath: modelPath, delegate: 'CPU' },
+      const [{ HandLandmarker }, vision, modelBytes] = await Promise.all([
+        loadMediaPipeModule(),
+        getVisionFileset(wasmPath),
+        fetchModelBytes(modelPath),
+      ]);
+
+      const isMobile =
+        typeof navigator !== 'undefined' &&
+        /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+      const createLandmarker = (delegate: 'GPU' | 'CPU') =>
+        HandLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetBuffer: modelBytes.slice(),
+            delegate,
+          },
           runningMode: 'VIDEO',
           numHands: 2,
+          minHandDetectionConfidence: 0.6,
+          minHandPresenceConfidence: 0.55,
+          minTrackingConfidence: 0.55,
         });
-      } catch {
-        this.disable();
-        this.setStatus('error');
-        return this.status;
+
+      if (isMobile) {
+        // Mobile Safari/Chrome often stall on WebGL GPU TFLite delegate; CPU initializes cleanly
+        this.handLandmarker = await createLandmarker('CPU');
+      } else {
+        try {
+          this.handLandmarker = await withTimeout(createLandmarker('GPU'), 6000);
+        } catch {
+          this.handLandmarker = await createLandmarker('CPU');
+        }
       }
+    } catch {
+      this.disable();
+      this.setStatus('error');
+      return this.status;
     }
 
     this.running = true;

@@ -1101,7 +1101,7 @@ export class AppController {
       e.clientY - this.pointerDownPos.y
     );
     this.pointerDownPos = null;
-    const tapThreshold = e.pointerType === 'touch' ? 14 : 6;
+    const tapThreshold = e.pointerType === 'touch' ? 24 : 6;
     if (dist > tapThreshold) return;
 
     const sc = this.machine.getSnapshot().scene;
@@ -1132,7 +1132,8 @@ export class AppController {
         e.clientX,
         e.clientY,
         dom,
-        this.renderEngine.camera
+        this.renderEngine.camera,
+        e.pointerType === 'touch'
       );
       if (hitIdx !== null) {
         this.lastCanvasTap = null;

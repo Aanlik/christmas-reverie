@@ -40,6 +40,7 @@ export class MemoryCardModal {
   private flipped = false;
   private swipeStart: { x: number; y: number; time: number } | null = null;
   private suppressTapFlip = false;
+  private openedAt = 0;
   private locale: Locale = 'zh-CN';
   private cb: MemoryCardCallbacks;
   private autoFlipToBackTimer: number | null = null;
@@ -174,6 +175,7 @@ export class MemoryCardModal {
     this.noteInput.addEventListener('input', saveHandler);
 
     this.backdrop.addEventListener('click', (e) => {
+      if (performance.now() - this.openedAt < 450) return;
       if (e.target === this.backdrop) {
         this.cb.onClose();
       }
@@ -226,6 +228,9 @@ export class MemoryCardModal {
     );
 
     photoWrap.addEventListener('click', () => {
+      if (performance.now() - this.openedAt < 450) {
+        return;
+      }
       if (this.suppressTapFlip) {
         this.suppressTapFlip = false;
         return;
@@ -256,6 +261,7 @@ export class MemoryCardModal {
   }
 
   show(item: MemoryItem, opts?: MemoryCardShowOptions): void {
+    this.openedAt = performance.now();
     this.clearCloseAnimTimer();
     this.clearAutoFlipTimers();
 
