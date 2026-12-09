@@ -138,22 +138,24 @@ export class AudioManager {
     const audio = new Audio();
     audio.src = url;
     audio.loop = true;
-    audio.preload = 'auto';
+    audio.preload = isObjectUrl ? 'auto' : 'metadata';
     audio.crossOrigin = 'anonymous';
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
+        audio.onloadedmetadata = null;
         audio.oncanplay = null;
         audio.oncanplaythrough = null;
         audio.onerror = null;
       };
-      audio.oncanplay = () => {
+      const done = () => {
         cleanup();
         resolve();
       };
-      audio.oncanplaythrough = () => {
-        cleanup();
-        resolve();
-      };
+      if (!isObjectUrl) {
+        audio.onloadedmetadata = done;
+      }
+      audio.oncanplay = done;
+      audio.oncanplaythrough = done;
       audio.onerror = () => {
         cleanup();
         reject(new Error('Audio decode failed'));

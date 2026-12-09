@@ -200,8 +200,19 @@ describe('Enhancements: Settings, Crystal Globe Scale, Card Auto-Flip, Server Sy
       const audioFile = new File([new Uint8Array([1, 2, 3])], 'carol.mp3', {
         type: 'audio/mpeg',
       });
-      const uploaded = await store.uploadAudio(audioFile);
-      expect(uploaded.exists).toBe(true);
+      const progressEvents: number[] = [];
+      const origXhr = globalThis.XMLHttpRequest;
+      // Force fetch branch in happy-dom to verify progress completion callback cleanly
+      (globalThis as unknown as { XMLHttpRequest?: unknown }).XMLHttpRequest = undefined;
+      try {
+        const uploaded = await store.uploadAudio(audioFile, (r) =>
+          progressEvents.push(r)
+        );
+        expect(uploaded.exists).toBe(true);
+        expect(progressEvents).toContain(1);
+      } finally {
+        globalThis.XMLHttpRequest = origXhr;
+      }
       await store.deleteAudio();
 
       expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([

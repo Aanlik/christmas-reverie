@@ -1,4 +1,4 @@
-import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+import type { HandLandmarker } from '@mediapipe/tasks-vision';
 import type { CameraStatus, GestureKind, SceneState } from '../app/types.ts';
 import { classifyLandmarks, classifyTwoHands } from './GestureClassifier.ts';
 import {
@@ -109,6 +109,9 @@ export class GestureService {
         window.location.href
       ).href;
 
+      const { FilesetResolver, HandLandmarker } = await import(
+        '@mediapipe/tasks-vision'
+      );
       const vision = await FilesetResolver.forVisionTasks(wasmPath);
       this.handLandmarker = await HandLandmarker.createFromOptions(vision, {
         baseOptions: {
@@ -128,7 +131,10 @@ export class GestureService {
           'mediapipe/models/hand_landmarker.task',
           window.location.href
         ).href;
-        const vision = await FilesetResolver.forVisionTasks(wasmPath);
+        const { FilesetResolver, HandLandmarker } = await import(
+        '@mediapipe/tasks-vision'
+      );
+      const vision = await FilesetResolver.forVisionTasks(wasmPath);
         this.handLandmarker = await HandLandmarker.createFromOptions(vision, {
           baseOptions: { modelAssetPath: modelPath, delegate: 'CPU' },
           runningMode: 'VIDEO',

@@ -115,6 +115,7 @@ export class AppController {
     { timer: number; title: string; date: string; note: string }
   >();
   private pendingAutoPlayUnlock = false;
+  private cloudAudioName: string | null = null;
   private photoFireworkCursor = 0;
   private pointerDownPos: { x: number; y: number } | null = null;
   private activePointers = new Map<
@@ -135,19 +136,6 @@ export class AppController {
     await this.db.init();
     this.settings = await this.db.loadSettings();
 
-    try {
-      await this.serverPhotos.checkAvailability();
-      if (this.serverPhotos.isAvailable()) {
-        const serverSettings = await this.serverPhotos.loadSettings();
-        if (serverSettings) {
-          this.settings = migrateSettings({ ...this.settings, ...serverSettings });
-          await this.db.saveSettings(this.settings);
-        }
-      }
-    } catch {
-      // Fall back silently to local IndexedDB settings
-    }
-
     const prefersReduced =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -156,6 +144,7 @@ export class AppController {
     }
 
     if (!RenderEngine.isWebGL2Supported()) {
+      this.removeBootLoader();
       this.renderUnsupportedFallback();
       this.machine.dispatch({ type: 'INIT_FAILED', reason: 'WebGL2 unsupported' });
       return;
@@ -164,6 +153,7 @@ export class AppController {
     this.stageEl = document.createElement('div');
     this.stageEl.className = 'stage-canvas';
     this.container.appendChild(this.stageEl);
+    this.removeBootLoader();
 
     this.qualityManager = new QualityManager(this.settings.quality, (preset) => {
       this.renderEngine?.applyQualityPreset(preset);
@@ -274,6 +264,7 @@ export class AppController {
       onUseBuiltInAudio: () => {
         this.pendingAutoPlayUnlock = false;
         this.audio.useBuiltInSynth();
+        this.hud.setCloudAudioStatus(this.cloudAudioName, false);
         void this.updateSettings({ useCustomAudio: false });
         this.hud.updateSceneUI(
           this.machine.getSnapshot().scene,
@@ -401,11 +392,21 @@ export class AppController {
     };
   }
 
+  private removeBootLoader(): void {
+    const loader = document.getElementById('boot-loader');
+    if (loader) {
+      loader.remove();
+    }
+  }
+
   private async loadInitialDataAsync(): Promise<void> {
-    const [constellationsRes, wishesRes] = await Promise.allSettled([
-      this.db.listConstellations(),
-      this.db.listWishes(),
-    ]);
+    const [constellationsRes, wishesRes, serverAvailRes] =
+      await Promise.allSettled([
+        this.db.listConstellations(),
+        this.db.listWishes(),
+        this.serverPhotos.checkAvailability(),
+      ]);
+
     if (constellationsRes.status === 'fulfilled') {
       this.constellations = constellationsRes.value;
     }
@@ -413,40 +414,66 @@ export class AppController {
       this.wishes = wishesRes.value;
     }
 
-    if (this.serverPhotos.isAvailable()) {
-      try {
-        const serverConstellations = await this.serverPhotos.listConstellations();
-        if (serverConstellations.length > 0) {
-          this.constellations = serverConstellations;
+    const serverAvailable =
+      serverAvailRes.status === 'fulfilled' && serverAvailRes.value;
+
+    let audioMeta: Awaited<ReturnType<ServerPhotoStore['getAudioMeta']>> | null =
+      null;
+
+    if (serverAvailable) {
+      const [
+        serverSettingsRes,
+        serverConstRes,
+        serverWishesRes,
+        serverMemoriesRes,
+        audioMetaRes,
+      ] = await Promise.allSettled([
+        this.serverPhotos.loadSettings(),
+        this.serverPhotos.listConstellations(),
+        this.serverPhotos.listWishes(),
+        this.serverPhotos.listMemories(),
+        this.serverPhotos.getAudioMeta(),
+      ]);
+
+      if (serverSettingsRes.status === 'fulfilled' && serverSettingsRes.value) {
+        const merged = migrateSettings({
+          ...this.settings,
+          ...serverSettingsRes.value,
+        });
+        this.applySyncedSettings(merged);
+        void this.db.saveSettings(merged).catch(() => {});
+      }
+
+      if (serverConstRes.status === 'fulfilled') {
+        if (serverConstRes.value.length > 0) {
+          this.constellations = serverConstRes.value;
         } else if (this.constellations.length > 0) {
           void this.serverPhotos.saveConstellations(this.constellations);
         }
-      } catch {
-        // Keep local constellations
       }
 
-      try {
-        const serverWishes = await this.serverPhotos.listWishes();
-        if (serverWishes.length > 0) {
-          this.wishes = serverWishes;
+      if (serverWishesRes.status === 'fulfilled') {
+        if (serverWishesRes.value.length > 0) {
+          this.wishes = serverWishesRes.value;
         } else if (this.wishes.length > 0) {
           void this.serverPhotos.saveWishes(this.wishes);
         }
-      } catch {
-        // Keep local wishes
       }
-    }
 
-    this.brush3D.loadConstellations(this.constellations);
-    this.hud.setWishes(this.wishes);
-
-    try {
-      if (this.serverPhotos.isAvailable()) {
-        this.userMemories = await this.serverPhotos.listMemories();
+      if (serverMemoriesRes.status === 'fulfilled') {
+        this.userMemories = serverMemoriesRes.value;
       } else {
-        this.userMemories = await this.db.listMemories();
+        try {
+          this.userMemories = await this.db.listMemories();
+        } catch {
+          this.userMemories = [];
+        }
       }
-    } catch {
+
+      if (audioMetaRes.status === 'fulfilled') {
+        audioMeta = audioMetaRes.value;
+      }
+    } else {
       try {
         this.userMemories = await this.db.listMemories();
       } catch {
@@ -454,23 +481,90 @@ export class AppController {
       }
     }
 
+    this.brush3D.loadConstellations(this.constellations);
+    this.hud.setWishes(this.wishes);
+
     try {
       await this.refreshMemoriesDisplay();
     } catch {
       // Keep running even if gallery texture setup partially fails
     }
 
-    if (this.serverPhotos.isAvailable() && this.settings.useCustomAudio !== false) {
-      try {
-        const meta = await this.serverPhotos.getAudioMeta();
-        if (meta.exists && meta.url) {
-          const version = meta.updatedAt ? `?v=${meta.updatedAt}` : '';
-          await this.audio.loadCustomAudioUrl(`${meta.url}${version}`);
+    if (audioMeta?.exists && audioMeta.url) {
+      this.cloudAudioName = audioMeta.originalName || 'custom-audio';
+      const useCustom = this.settings.useCustomAudio !== false;
+      this.hud.setCloudAudioStatus(this.cloudAudioName, useCustom);
+      if (useCustom) {
+        try {
+          const version = audioMeta.updatedAt ? `?v=${audioMeta.updatedAt}` : '';
+          await this.audio.loadCustomAudioUrl(`${audioMeta.url}${version}`);
           await this.startDefaultCustomAudio();
+        } catch {
+          // Ignore audio preload failures
         }
-      } catch {
-        // Ignore audio preload failures
       }
+    } else {
+      this.hud.setCloudAudioStatus(null, false);
+    }
+  }
+
+  private applySyncedSettings(next: AppSettings): void {
+    const prevTheme = this.settings.theme;
+    const prevSnow = this.settings.snow;
+    const prevReduced = this.settings.reducedMotion;
+    const prevAutoHide = this.settings.autoHideHud;
+    const prevQuality = this.settings.quality;
+    const prevGifts = this.settings.giftLetters;
+
+    this.settings = next;
+    this.hud.applySettings(this.settings);
+    this.cardModal.applyLocale(this.settings.locale);
+    this.audio.setVolume(this.settings.volume);
+    this.audio.setMuted(this.settings.muted);
+
+    if (this.settings.theme !== prevTheme) {
+      const theme = THEMES[this.settings.theme];
+      this.scene3D.setTheme(this.renderEngine.scene, theme);
+      this.globe3D.applyTheme(theme);
+      this.brush3D.applyTheme(theme);
+      this.gifts3D.applyTheme(theme);
+      this.gallery3D.applyTheme(theme);
+      this.fireworks.applyTheme(theme);
+      this.meteors.applyTheme(theme);
+      this.wishingPool.applyTheme(theme);
+    }
+    if (this.settings.snow !== prevSnow) {
+      const sc = this.machine.getSnapshot().scene;
+      this.scene3D.setSnowEnabled(sc === 'GLOBE' ? false : this.settings.snow);
+    }
+    if (this.settings.reducedMotion !== prevReduced) {
+      this.renderEngine.setReducedMotion(this.settings.reducedMotion);
+    }
+    if (this.settings.autoHideHud !== prevAutoHide) {
+      if (!this.settings.autoHideHud) {
+        this.hud.setHudHidden(false);
+      }
+      this.resetAutoHideTimer();
+    }
+    if (this.settings.giftLetters.length !== prevGifts.length) {
+      this.gifts3D.setBoxCount(this.settings.giftLetters.length);
+    }
+    if (this.settings.quality !== prevQuality) {
+      this.qualityManager.setConfiguredTier(this.settings.quality);
+    }
+    if (this.settings.randomFireworksEnabled) {
+      this.scheduleRandomFireworks(true);
+    } else {
+      this.clearRandomFireworks();
+    }
+    const sc = this.machine.getSnapshot().scene;
+    if (
+      this.settings.autoOpenMemoryEnabled &&
+      (sc === 'NEBULA' || sc === 'SCATTER')
+    ) {
+      this.scheduleAutoOpenMemory();
+    } else {
+      this.clearAutoOpenMemory();
     }
   }
 
@@ -1450,6 +1544,7 @@ export class AppController {
   private async handleUploadAudio(file: File): Promise<void> {
     try {
       this.pendingAutoPlayUnlock = false;
+      this.hud.setAudioUploadProgress({ ratio: 0.05, filename: file.name });
       await this.audio.loadCustomAudio(file);
       if (!this.audio.isPlaying()) {
         await this.audio.play();
@@ -1459,16 +1554,42 @@ export class AppController {
         this.audio.isPlaying(),
         this.brushMode
       );
+
+      if (!this.serverPhotos.isAvailable()) {
+        await this.serverPhotos.checkAvailability();
+      }
       if (this.serverPhotos.isAvailable()) {
         try {
-          await this.serverPhotos.uploadAudio(file);
+          const meta = await this.serverPhotos.uploadAudio(file, (ratio) => {
+            this.hud.setAudioUploadProgress({
+              ratio: 0.08 + ratio * 0.92,
+              filename: file.name,
+            });
+          });
+          this.cloudAudioName = meta.originalName || file.name;
+          this.hud.setCloudAudioStatus(this.cloudAudioName, true);
+          this.hud.setAudioUploadProgress({
+            ratio: 1,
+            filename: this.cloudAudioName,
+            done: true,
+          });
+          window.setTimeout(() => this.hud.setAudioUploadProgress(null), 1400);
           await this.updateSettings({ useCustomAudio: true });
+          const snapshot = {
+            ...this.settings,
+            giftLetters: [...this.settings.giftLetters],
+          };
+          void this.serverPhotos.saveSettings(snapshot).catch(() => {});
           this.hud.showToast(t(this.settings.locale).toastAudioSavedServer);
         } catch {
+          this.hud.setAudioUploadProgress(null);
           this.hud.showToast(t(this.settings.locale).toastAudioError);
         }
+      } else {
+        this.hud.setAudioUploadProgress(null);
       }
     } catch {
+      this.hud.setAudioUploadProgress(null);
       this.hud.showToast(t(this.settings.locale).toastAudioError);
     }
   }
@@ -1549,6 +1670,8 @@ export class AppController {
       await this.serverPhotos.deleteAudio();
     }
     this.audio.useBuiltInSynth();
+    this.cloudAudioName = null;
+    this.hud.setCloudAudioStatus(null, false);
     this.userMemories = [];
     this.constellations = [];
     this.wishes = [];

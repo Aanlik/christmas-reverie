@@ -296,16 +296,50 @@ export class ServerPhotoStore {
     }
   }
 
-  async uploadAudio(file: File): Promise<ServerAudioMeta> {
+  async uploadAudio(
+    file: File,
+    onProgress?: (ratio: number) => void
+  ): Promise<ServerAudioMeta> {
     const contentType =
       file.type && file.type.startsWith('audio/') ? file.type : 'audio/mpeg';
+    const encodedName = encodeURIComponent(file.name || 'custom-audio');
+
+    if (typeof XMLHttpRequest !== 'undefined') {
+      return await new Promise<ServerAudioMeta>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('PUT', '/api/audio');
+        xhr.setRequestHeader('Content-Type', contentType);
+        xhr.setRequestHeader('X-Audio-Filename', encodedName);
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            onProgress?.(Math.min(0.98, ev.loaded / ev.total));
+          }
+        };
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            onProgress?.(1);
+            try {
+              resolve(JSON.parse(xhr.responseText || '{}') as ServerAudioMeta);
+            } catch {
+              resolve({ exists: true, url: '/api/audio' });
+            }
+          } else {
+            reject(new Error(`Server audio upload failed (${xhr.status})`));
+          }
+        };
+        xhr.onerror = () =>
+          reject(new Error('Network error during audio upload'));
+        xhr.send(file);
+      });
+    }
+
     const res = await fetchWithTimeout(
       '/api/audio',
       {
         method: 'PUT',
         headers: {
           'Content-Type': contentType,
-          'X-Audio-Filename': encodeURIComponent(file.name || 'custom-audio'),
+          'X-Audio-Filename': encodedName,
         },
         body: file,
       },
@@ -314,6 +348,7 @@ export class ServerPhotoStore {
     if (!res.ok) {
       throw new Error(`Server audio upload failed (${res.status})`);
     }
+    onProgress?.(1);
     return (await res.json()) as ServerAudioMeta;
   }
 

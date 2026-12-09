@@ -108,6 +108,10 @@ export class HudController {
   private giftLettersListEl: HTMLDivElement;
   private addGiftBtn: HTMLButtonElement;
   private audioUploadInput: HTMLInputElement;
+  private audioStatusEl: HTMLParagraphElement;
+  private audioUploadProgressWrap: HTMLDivElement;
+  private audioUploadProgressFill: HTMLDivElement;
+  private audioUploadProgressLabel: HTMLSpanElement;
   private volumeSlider: HTMLInputElement;
   private muteToggle: HTMLInputElement;
   private snowToggle: HTMLInputElement;
@@ -142,6 +146,8 @@ export class HudController {
 
   private previewVisible = true;
   private currentSettings: AppSettings;
+  private cloudAudioName: string | null = null;
+  private usingCustomAudioTrack = false;
 
   constructor(
     parent: HTMLElement,
@@ -492,11 +498,31 @@ export class HudController {
       this.cb.onUseBuiltInAudio()
     );
     builtInAudioBtn.dataset.i18n = 'useBuiltInAudio';
+
+    this.audioUploadProgressWrap = document.createElement('div');
+    this.audioUploadProgressWrap.className = 'upload-progress-wrap';
+    this.audioUploadProgressLabel = document.createElement('span');
+    this.audioUploadProgressLabel.className = 'hint-text';
+    const audioProgressTrack = document.createElement('div');
+    audioProgressTrack.className = 'upload-progress-track';
+    this.audioUploadProgressFill = document.createElement('div');
+    this.audioUploadProgressFill.className = 'upload-progress-fill';
+    audioProgressTrack.appendChild(this.audioUploadProgressFill);
+    this.audioUploadProgressWrap.append(
+      this.audioUploadProgressLabel,
+      audioProgressTrack
+    );
+
+    this.audioStatusEl = document.createElement('p');
+    this.audioStatusEl.className = 'hint-text';
+
     soundSec.append(
       soundHeading,
       volRow,
       muteRow,
       uploadAudioBtn,
+      this.audioUploadProgressWrap,
+      this.audioStatusEl,
       builtInAudioBtn,
       this.audioUploadInput
     );
@@ -1096,6 +1122,40 @@ export class HudController {
 
     this.countdownLabel.textContent = dict.fwCountdown;
     this.countdownCancelBtn.textContent = dict.fwCancel;
+    this.renderCloudAudioStatus();
+  }
+
+  setCloudAudioStatus(trackName: string | null, usingCustom: boolean): void {
+    this.cloudAudioName = trackName;
+    this.usingCustomAudioTrack = usingCustom;
+    this.renderCloudAudioStatus();
+  }
+
+  private renderCloudAudioStatus(): void {
+    const dict = t(this.currentSettings.locale);
+    if (this.usingCustomAudioTrack && this.cloudAudioName) {
+      this.audioStatusEl.textContent = `${dict.audioCloudDefaultPrefix}${this.cloudAudioName}`;
+    } else {
+      this.audioStatusEl.textContent = dict.audioBuiltInDefault;
+    }
+  }
+
+  setAudioUploadProgress(
+    progress: { ratio: number; filename?: string; done?: boolean } | null
+  ): void {
+    if (!progress) {
+      this.audioUploadProgressWrap.classList.remove('open');
+      this.audioUploadProgressFill.style.width = '0%';
+      this.audioUploadProgressLabel.textContent = '';
+      return;
+    }
+    const dict = t(this.currentSettings.locale);
+    const pct = Math.min(100, Math.max(0, Math.round(progress.ratio * 100)));
+    this.audioUploadProgressWrap.classList.add('open');
+    this.audioUploadProgressFill.style.width = `${pct}%`;
+    this.audioUploadProgressLabel.textContent = progress.done
+      ? `${dict.audioUploadProgressDone}${progress.filename ? ` (${progress.filename})` : ''}`
+      : `${dict.audioUploadProgressPrefix} (${pct}%)`;
   }
 
   updateSceneUI(
